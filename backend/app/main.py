@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,8 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+
+from app import social
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -33,7 +36,67 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 CLIP_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="Clipflow API", version="0.1.0")
+async def publish_worker() -> None:
+    while True:
+        await asyncio.sleep(15)
+        now = datetime.now(timezone.utc)
+        async with storage_lock:
+            posts = read_posts()
+            due = [
+                dict(post)
+                for post in posts
+                if post.get("status") == "scheduled"
+                and post.get("scheduled_at")
+                and datetime.fromisoformat(post["scheduled_at"]).astimezone(timezone.utc) <= now
+            ]
+        for due_post in due:
+            post_id = due_post.get("id", "")
+            clip_path = CLIP_DIR / f"{post_id}.mp4"
+            platform_results = due_post.setdefault("platform_results", {})
+            if not clip_path.is_file():
+                for platform in due_post.get("platforms", []):
+                    if platform_results.get(platform, {}).get("status") in {"published", "scheduled", "failed"}:
+                        continue
+                    platform_results[platform] = {"status": "failed", "error": "Rendered clip file is missing."}
+            else:
+                for platform in due_post.get("platforms", []):
+                    if platform == "youtube" or platform_results.get(platform, {}).get("status") in {"published", "scheduled", "failed"}:
+                        continue
+                    try:
+                        platform_results[platform] = await social.publish_due(platform, due_post, clip_path)
+                    except Exception as error:
+                        platform_results[platform] = {"status": "failed", "error": str(error)[:400]}
+            async with storage_lock:
+                current = read_posts()
+                post = next((item for item in current if item.get("id") == post_id), None)
+                if not post or post.get("status") != "scheduled":
+                    continue
+                post["platform_results"] = platform_results
+                states = [platform_results.get(key, {}).get("status") for key in post.get("platforms", [])]
+                if states and all(state in {"published", "scheduled"} for state in states):
+                    post["status"] = "published"
+                    post["published_at"] = utc_now()
+                elif any(state == "failed" for state in states):
+                    post["status"] = "failed"
+                post["updated_at"] = utc_now()
+                write_posts(current)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    worker = asyncio.create_task(publish_worker())
+    try:
+        yield
+    finally:
+        worker.cancel()
+        try:
+            await worker
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(title="Clipflow API", version="0.2.0", lifespan=lifespan)
+app.include_router(social.router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -311,8 +374,13 @@ async def config() -> dict[str, Any]:
         "transcription_configured": _faster_whisper_available(),
         "local_transcription_available": _faster_whisper_available(),
         "video_rendering_available": shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None,
-        "publishing_configured": False,
-        "message": "Claude selects clips from a local transcript; FFmpeg renders each clip. Social publishing still needs platform OAuth setup.",
+        "publishing_configured": any(
+            all(os.getenv(key, "").strip() for key in pair)
+            for pair in (("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"),
+                         ("X_CLIENT_ID", "X_CLIENT_SECRET"),
+                         ("LINKEDIN_CLIENT_ID", "LINKEDIN_CLIENT_SECRET"))
+        ),
+        "message": "Social publishing needs your platform developer credentials and account sign-in.",
     }
 
 
@@ -382,6 +450,23 @@ async def get_clip(clip_id: str) -> FileResponse:
 async def list_posts() -> list[dict[str, Any]]:
     async with storage_lock:
         return read_posts()
+
+
+@app.get("/api/reports/weekly")
+async def weekly_report() -> dict[str, Any]:
+    async with storage_lock:
+        posts = read_posts()
+    published = [post for post in posts if post.get("status") == "published"]
+    return {
+        "period_days": 7,
+        "published_posts": len(published),
+        "platforms": {
+            platform: sum(1 for post in published if post.get("platform_results", {}).get(platform, {}).get("status") == "published")
+            for platform in ("youtube", "x", "linkedin")
+        },
+        "analytics_available": False,
+        "message": "Publishing status is tracked. View and engagement counts require each platform's analytics permission.",
+    }
 
 
 @app.post("/api/generate")
@@ -479,35 +564,72 @@ async def generate_drafts(request: GenerateRequest) -> dict[str, Any]:
 
 @app.patch("/api/posts/{post_id}")
 async def update_post(post_id: str, request: UpdatePostRequest) -> dict[str, Any]:
+    normalized_schedule: datetime | None = None
     async with storage_lock:
         posts = read_posts()
         post = next((item for item in posts if item.get("id") == post_id), None)
         if post is None:
             raise HTTPException(status_code=404, detail="Draft not found.")
-        if request.status is not None:
-            if request.status not in {"review", "approved", "scheduled"}:
-                raise HTTPException(status_code=400, detail="Status must be review, approved, or scheduled.")
-            if request.status == "scheduled" and post.get("status") != "approved":
-                raise HTTPException(status_code=409, detail="Approve this draft before scheduling it.")
-            if request.status == "scheduled" and request.scheduled_at is None:
-                raise HTTPException(status_code=400, detail="A publish date and time are required.")
-            post["status"] = request.status
         if request.copy is not None:
             allowed = set(post.get("platforms", []))
             post["copy"] = {**post.get("copy", {}), **{key: value[:5000] for key, value in request.copy.items() if key in allowed}}
-        if request.scheduled_at is not None:
-            if post.get("status") != "scheduled":
-                raise HTTPException(status_code=409, detail="Set status to scheduled after approval before adding a publish time.")
+        if request.status == "scheduled":
+            if post.get("status") != "approved":
+                raise HTTPException(status_code=409, detail="Approve this draft before scheduling it.")
+            if request.scheduled_at is None:
+                raise HTTPException(status_code=400, detail="A publish date and time are required.")
             scheduled_at = request.scheduled_at
             if scheduled_at.tzinfo is None:
                 scheduled_at = scheduled_at.replace(tzinfo=timezone.utc)
             scheduled_at = scheduled_at.astimezone(timezone.utc)
             if scheduled_at <= datetime.now(timezone.utc):
                 raise HTTPException(status_code=400, detail="Choose a future date and time.")
-            post["scheduled_at"] = scheduled_at.isoformat()
+            normalized_schedule = scheduled_at
+        elif request.status is not None:
+            if request.status not in {"review", "approved"}:
+                raise HTTPException(status_code=400, detail="Status must be review, approved, or scheduled.")
+            # A future YouTube release has already been sent to YouTube itself and cannot
+            # safely be unscheduled from this local queue yet.
+            if request.status == "approved" and post.get("platform_results", {}).get("youtube", {}).get("status") == "scheduled":
+                raise HTTPException(status_code=409, detail="This YouTube video is already scheduled on YouTube. Change its release time in YouTube Studio.")
+            post["status"] = request.status
+            if request.status == "approved":
+                post["scheduled_at"] = None
+                post["platform_results"] = {}
         post["updated_at"] = utc_now()
         write_posts(posts)
+
+    if normalized_schedule is None:
         return post
+
+    platforms = list(post.get("platforms", []))
+    await social.ensure_schedulable(platforms)
+    results: dict[str, dict[str, str]] = {}
+    if "youtube" in platforms:
+        clip_path = CLIP_DIR / f"{post_id}.mp4"
+        if not clip_path.is_file():
+            raise HTTPException(status_code=404, detail="Rendered clip is missing. Create the clip again before scheduling.")
+        try:
+            results["youtube"] = await social.schedule_youtube(post, clip_path, normalized_schedule.isoformat())
+        except HTTPException:
+            raise
+        except Exception as error:
+            raise HTTPException(status_code=502, detail=f"YouTube could not schedule this clip: {str(error)[:250]}") from error
+    for platform in platforms:
+        if platform != "youtube":
+            results[platform] = {"status": "queued"}
+
+    async with storage_lock:
+        posts = read_posts()
+        current = next((item for item in posts if item.get("id") == post_id), None)
+        if current is None:
+            raise HTTPException(status_code=404, detail="Draft not found.")
+        current["status"] = "scheduled"
+        current["scheduled_at"] = normalized_schedule.isoformat()
+        current["platform_results"] = results
+        current["updated_at"] = utc_now()
+        write_posts(posts)
+        return current
 
 
 @app.delete("/api/posts/{post_id}")

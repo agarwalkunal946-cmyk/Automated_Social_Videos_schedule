@@ -100,4 +100,43 @@ In the website, choose **Create content**, upload an MP4, MOV, WEBM or M4V, and 
 
 Keep the API key in `backend/.env`; do not add it to React code or commit it to GitHub. `.env`, the local Python environment and uploaded videos are excluded from Git. You can choose `WHISPER_MODEL=tiny`, `base` or `small` in `backend/.env` to trade transcription speed against accuracy.
 
-Social account connections, automatic publishing/scheduling, Google Drive import and real weekly analytics are not connected yet. Those screens are prototypes and do not publish posts or fetch live statistics.
+Google Drive import and live social analytics are not connected yet. Publishing needs each platform's developer app setup described below.
+
+## Connect YouTube, X and LinkedIn
+
+The app now has OAuth sign-in and a real publishing queue for these three platforms. You still need to create developer apps in your own platform accounts; this project cannot connect accounts until those app credentials are added.
+
+In `backend/.env`, fill in the provider client IDs and secrets. Never put these values in React, GitHub, or a message/chat. In each provider app, register the matching callback below exactly:
+
+| Platform | Callback URL |
+| --- | --- |
+| YouTube | `http://localhost:8000/api/social/youtube/callback` |
+| X | `http://localhost:8000/api/social/x/callback` |
+| LinkedIn | `http://localhost:8000/api/social/linkedin/callback` |
+
+### YouTube
+
+Create a project in [Google Cloud Console](https://console.cloud.google.com/), enable **YouTube Data API v3**, and create an OAuth client for a web application. Add the callback above as an authorized redirect URI. Put its client ID and secret in `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+
+When you schedule a YouTube clip, the app uploads it right away as **private** with YouTube's future publish time. YouTube publishes it at that time, even if this computer is off.
+
+### X
+
+Create an app in the [X Developer Console](https://developer.x.com/), enable OAuth 2.0 for a web app, and allow the scopes used by this app: `tweet.read`, `tweet.write`, `users.read`, `media.write` and `offline.access`. Add the callback above and fill `X_CLIENT_ID` and `X_CLIENT_SECRET`.
+
+**X is not free for posting.** Its current developer pricing lists **$0.015 per created post request**. The app therefore leaves X publishing off by default. Only after checking X billing, deliberately set `X_PAID_POSTING_ENABLED=true` in `backend/.env` and restart FastAPI. Connecting X alone does not turn on paid publishing.
+
+### LinkedIn
+
+Create an app in [LinkedIn Developer Portal](https://www.linkedin.com/developers/) and add the callback above. LinkedIn requires the app to have access to its posting product/permission (`w_member_social`); Community Management access is reviewed by LinkedIn and is not guaranteed. Fill `LINKEDIN_CLIENT_ID` and `LINKEDIN_CLIENT_SECRET` after access is granted. Set `LINKEDIN_API_VERSION` to a currently supported `YYYYMM` version when LinkedIn retires older versions.
+
+### Schedule a clip
+
+1. Connect the account in **Social accounts**. Tokens are encrypted on this computer under `backend/data/`.
+2. Create and review a clip, then click **Approve**.
+3. Choose **Schedule** and a future time.
+4. YouTube is handed the private upload and release time immediately. X and LinkedIn are posted by the FastAPI worker at the scheduled time.
+
+For X and LinkedIn, keep this computer awake and both FastAPI and the React app running at the scheduled time. This local setup is not an always-on cloud scheduler. The approval queue reports a publishing error if a provider rejects a scheduled post.
+
+The reports page currently tracks publication status only; live views, likes and engagement still need separate analytics permissions and API work. Instagram publishing is not part of this three-platform connection setup.

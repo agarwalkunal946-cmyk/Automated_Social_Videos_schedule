@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 const API = "/api";
 const PLATFORMS = {
-  instagram: { name: "Instagram", icon: "◎", className: "instagram" },
   youtube: { name: "YouTube Shorts", icon: "▶", className: "youtube" },
   linkedin: { name: "LinkedIn", icon: "in", className: "linkedin" },
   x: { name: "X", icon: "𝕏", className: "x" },
@@ -48,7 +47,8 @@ function App() {
   const [uploading, setUploading] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [prompt, setPrompt] = useState("");
-  const [selectedPlatforms, setSelectedPlatforms] = useState(["instagram", "youtube"]);
+  const [selectedPlatforms, setSelectedPlatforms] = useState(["youtube", "linkedin", "x"]);
+  const [accounts, setAccounts] = useState({});
   const [filter, setFilter] = useState("all");
   const [toast, setToast] = useState("");
   const [schedulePost, setSchedulePost] = useState(null);
@@ -66,12 +66,13 @@ function App() {
 
   useEffect(() => {
     let alive = true;
-    Promise.all([api("/health"), api("/config"), api("/posts")])
-      .then(([health, settings, savedPosts]) => {
+    Promise.all([api("/health"), api("/config"), api("/posts"), api("/social/accounts")])
+      .then(([health, settings, savedPosts, socialAccounts]) => {
         if (!alive) return;
         setBackendOnline(health.status === "ok");
         setConfig(settings);
         setPosts(savedPosts);
+        setAccounts(socialAccounts);
       })
       .catch((error) => {
         if (!alive) return;
@@ -82,6 +83,20 @@ function App() {
   }, []);
 
   useEffect(() => () => clearTimeout(toastTimer.current), []);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const connected = params.get("connected");
+    if (connected) {
+      api("/social/accounts").then(setAccounts).catch(() => {});
+      notify(`${PLATFORMS[connected]?.name || "Account"} connected.`);
+      window.history.replaceState({}, "", window.location.pathname);
+    }
+    if (params.get("connect") === "cancelled") {
+      notify("Account connection was cancelled.");
+      window.history.replaceState({}, "", window.location.pathname);
+    }
+  }, []);
 
   function notify(message) {
     setToast(message);
@@ -212,7 +227,18 @@ function App() {
     const saved = await updatePost(schedulePost.id, { status: "scheduled", scheduled_at: scheduledAt });
     if (saved) {
       setSchedulePost(null);
-      notify("Added to schedule. Publishing still needs platform connections.");
+      notify("Scheduled. YouTube will publish at that time; X and LinkedIn use the running backend.");
+    }
+  }
+
+  async function disconnectAccount(provider) {
+    try {
+      await api(`/social/${provider}`, { method: "DELETE" });
+      setAccounts(await api("/social/accounts"));
+      setConnectPlatform("");
+      notify(`${PLATFORMS[provider]?.name} disconnected.`);
+    } catch (error) {
+      notify(error.message || "Could not disconnect this account.");
     }
   }
 
@@ -257,7 +283,7 @@ function App() {
           <footer className="page-footer"><span>Made for creators who have more to say.</span><span><i className={`footer-dot ${backendOnline ? "" : "offline"}`}></i>{backendOnline ? "FastAPI connected" : "Waiting for backend"}</span></footer>
         </>}
 
-        {view === "create" && <><div className="page-heading"><div><div className="eyebrow">CONTENT STUDIO</div><h1>Create content</h1><p className="heading-subtitle">Upload a video and tell AI what you want to make.</p></div></div><div className="studio-layout"><CreatePanel {...{ file, fileId, uploading, generating, prompt, setPrompt, selectedPlatforms, togglePlatform, chooseFile, generate, fileRef, notify, config }} expanded/><aside className="studio-aside panel"><span className="section-kicker">HOW IT WORKS</span><h2>One video.<br/>Many moments.</h2><HowStep number="01" title="Upload a video" text="Choose a recording from your computer."/><HowStep number="02" title="Give it direction" text="Tell AI your audience, tone and what to find."/><HowStep number="03" title="Review and publish" text="Approve drafts before scheduling them."/><div className="aside-note"><span>✦</span> Every post waits for your approval. This version saves schedules locally; publishing isn't connected yet.</div></aside></div></>}
+        {view === "create" && <><div className="page-heading"><div><div className="eyebrow">CONTENT STUDIO</div><h1>Create content</h1><p className="heading-subtitle">Upload a video and tell AI what you want to make.</p></div></div><div className="studio-layout"><CreatePanel {...{ file, fileId, uploading, generating, prompt, setPrompt, selectedPlatforms, togglePlatform, chooseFile, generate, fileRef, notify, config }} expanded/><aside className="studio-aside panel"><span className="section-kicker">HOW IT WORKS</span><h2>One video.<br/>Many moments.</h2><HowStep number="01" title="Upload a video" text="Choose a recording from your computer."/><HowStep number="02" title="Give it direction" text="Tell AI your audience, tone and what to find."/><HowStep number="03" title="Review and publish" text="Approve drafts before scheduling them."/><div className="aside-note"><span>✦</span> Every post waits for your approval. Connect your accounts to schedule a real upload.</div></aside></div></>}
 
         {view === "review" && <><div className="page-heading"><div><div className="eyebrow">YOUR WORKFLOW</div><h1>Approval queue</h1><p className="heading-subtitle">Review every post before it gets scheduled.</p></div><button className="button button-soft" disabled={!pendingCount} onClick={approveAll}>Approve all</button></div><div className="filter-row">{[["all","All content"],["review","Needs review"],["approved","Approved"],["scheduled","Scheduled"]].map(([key,label])=><button key={key} className={`filter-pill ${filter===key?"active":""}`} onClick={()=>setFilter(key)}>{label} <span>{key==="all"?posts.length:posts.filter(post=>post.status===key).length}</span></button>)}</div><div className="review-cards">{posts.filter(post=>filter==="all"||post.status===filter).length===0?<Empty title={posts.length?"Nothing in this filter":"Your approval queue is clear"} text={posts.length?"Choose another filter or create new content.":"Upload a video and drafts will appear here for review."} action={() => navigate("create")} actionText="Create content"/>:posts.filter(post=>filter==="all"||post.status===filter).map(post=><ReviewCard key={post.id} post={post} onApprove={approve} onDiscard={discard} onSchedule={openSchedule} onUpdateCopy={updateCopy}/>)}</div></>}
 
@@ -265,19 +291,19 @@ function App() {
 
         {view === "reports" && <Reports posts={posts} notify={notify}/>}
 
-        {view === "channels" && <Channels onConnect={setConnectPlatform}/>}
+        {view === "channels" && <Channels accounts={accounts} onConnect={setConnectPlatform}/>}
         </div>
       </main>
 
       {toast && <div className="toast" role="status">{toast}</div>}
       {schedulePost && <div className="modal-backdrop" role="presentation" onMouseDown={(event)=>event.target===event.currentTarget&&setSchedulePost(null)}><div className="modal" role="dialog" aria-modal="true"><button className="modal-close" onClick={()=>setSchedulePost(null)} aria-label="Close"><Glyph name="close"/></button><span className="section-kicker">ALMOST THERE</span><h2>Schedule your post</h2><p>Choose when this approved post should go out.</p><label className="modal-label" htmlFor="scheduleDate">DATE</label><input id="scheduleDate" type="date" value={scheduleDate} onChange={event=>setScheduleDate(event.target.value)}/><label className="modal-label" htmlFor="scheduleTime">TIME</label><input id="scheduleTime" type="time" value={scheduleTime} onChange={event=>setScheduleTime(event.target.value)}/><div className="modal-actions"><button className="button button-soft" onClick={()=>setSchedulePost(null)}>Cancel</button><button className="button button-primary" onClick={saveSchedule}>Save schedule →</button></div></div></div>}
-      {connectPlatform && <div className="modal-backdrop" role="presentation" onMouseDown={(event)=>event.target===event.currentTarget&&setConnectPlatform("")}><div className="modal" role="dialog" aria-modal="true"><button className="modal-close" onClick={()=>setConnectPlatform("")} aria-label="Close"><Glyph name="close"/></button><span className="section-kicker">ACCOUNT CONNECTION</span><h2>Connect {PLATFORMS[connectPlatform]?.name}</h2><p>This prototype doesn't include OAuth setup. Live publishing needs a developer app, approved platform permissions and a secure server-side token store.</p><div className="connection-requirements"><strong>What comes next</strong><ul><li>Register the platform developer app</li><li>Set the allowed redirect URL</li><li>Complete account sign-in and permission review</li></ul></div><div className="modal-actions"><button className="button button-primary" onClick={()=>setConnectPlatform("")}>Got it</button></div></div></div>}
+      {connectPlatform && <ConnectModal platform={connectPlatform} account={accounts[connectPlatform]} onClose={()=>setConnectPlatform("")} onDisconnect={()=>disconnectAccount(connectPlatform)}/>}
     </div>
   );
 }
 
 function Stats({ videos, clips, pending, published }) {
-  return <div className="stats-grid"><Stat label="VIDEOS PROCESSED" value={videos} icon="video" tone="purple" foot="Saved by the API"/><Stat label="CLIP DRAFTS" value={clips} icon="▣" tone="mint" foot={`${pending} pending review`}/><Stat label="PUBLISHED POSTS" value={published} icon="check" tone="blue" foot="Platform publishing not connected"/><Stat label="TOTAL REACH" value="—" icon="trend" tone="peach" foot="After analytics are connected"/></div>;
+  return <div className="stats-grid"><Stat label="VIDEOS PROCESSED" value={videos} icon="video" tone="purple" foot="Saved by the API"/><Stat label="CLIP DRAFTS" value={clips} icon="▣" tone="mint" foot={`${pending} pending review`}/><Stat label="PUBLISHED POSTS" value={published} icon="check" tone="blue" foot="Scheduled and published status"/><Stat label="TOTAL REACH" value="—" icon="trend" tone="peach" foot="After analytics are connected"/></div>;
 }
 
 function Stat({ label, value, icon, tone, foot }) {
@@ -328,14 +354,24 @@ function ScheduleList({ posts, onUnschedule }) {
   return <div className="schedule-list panel">{items.map(post=><div className="scheduled-row" key={post.id}><div className="scheduled-date">{formatDate(post.scheduled_at)}<small>{formatTime(post.scheduled_at)}</small></div><div className="queue-thumb"><span>▶</span></div><div><strong>{post.title}</strong><div className="schedule-platforms">{post.platforms.map(key=><span key={key}>{PLATFORMS[key]?.name}</span>)}</div></div><button className="tiny-button" onClick={()=>onUnschedule(post)}>Unschedule</button></div>)}</div>;
 }
 
-function Channels({ onConnect }) {
+function Channels({ accounts, onConnect }) {
   const items = [
-    ["instagram","Instagram","Publish Reels and track reach, likes and comments."],
     ["youtube","YouTube","Schedule Shorts and measure views and watch time."],
     ["linkedin","LinkedIn","Share video posts with your professional network."],
     ["x","X","Post clips with platform-ready copy and hashtags."],
   ];
-  return <><div className="page-heading"><div><div className="eyebrow">CONNECTED ACCOUNTS</div><h1>Social accounts</h1><p className="heading-subtitle">Connect channels to publish and collect performance data.</p></div></div><div className="channel-grid">{items.map(([key,title,desc])=><article className="channel-card" key={key}><div className="channel-top"><span className={`channel-brand ${key}`}>{PLATFORMS[key].icon}</span><span className="channel-status">Not connected</span></div><h2>{title}</h2><p>{desc}</p><button className="button button-outline" onClick={()=>onConnect(key)}>Connect account →</button></article>)}</div><div className="security-note"><span>⌑</span><div><strong>Your accounts stay yours</strong><p>Live connections use each platform's sign-in and permissions. This project has not registered those apps yet.</p></div><span className="secure-lock">⌑ Secure connection</span></div></>;
+  return <><div className="page-heading"><div><div className="eyebrow">CONNECTED ACCOUNTS</div><h1>Social accounts</h1><p className="heading-subtitle">Connect channels to publish approved clips automatically.</p></div></div><div className="channel-grid">{items.map(([key,title,desc])=>{const account=accounts?.[key]||{};return <article className="channel-card" key={key}><div className="channel-top"><span className={`channel-brand ${key}`}>{PLATFORMS[key].icon}</span><span className="channel-status">{account.connected?`Connected${account.display_name?` · ${account.display_name}`:""}`:"Not connected"}</span></div><h2>{title}</h2><p>{account.note||desc}</p><button className="button button-outline" onClick={()=>onConnect(key)}>{account.connected?"Manage account →":"Connect account →"}</button></article>})}</div><div className="security-note"><span>⌑</span><div><strong>Private sign-in</strong><p>Tokens are encrypted and saved on this computer. Each platform must allow the developer app and requested permissions.</p></div><span className="secure-lock">⌑ Encrypted tokens</span></div></>;
+}
+
+function ConnectModal({ platform, account, onClose, onDisconnect }) {
+  const name = PLATFORMS[platform]?.name || platform;
+  const redirect = `http://localhost:8000/api/social/${platform}/callback`;
+  const setup = {
+    youtube: "Create Google OAuth web credentials and enable YouTube Data API.",
+    x: "Create an X OAuth 2.0 web app with read/write and media permissions. X charges for creating posts.",
+    linkedin: "Create a LinkedIn app and request the Community Management posting permission; LinkedIn reviews access.",
+  }[platform];
+  return <div className="modal-backdrop" role="presentation" onMouseDown={event=>event.target===event.currentTarget&&onClose()}><div className="modal" role="dialog" aria-modal="true"><button className="modal-close" onClick={onClose} aria-label="Close"><Glyph name="close"/></button><span className="section-kicker">ACCOUNT CONNECTION</span><h2>{account?.connected?`${name} connected`:`Connect ${name}`}</h2><p>{account?.connected?`This app is connected to ${account.display_name||`your ${name} account`}.`:setup}</p><div className="connection-requirements"><strong>Developer app callback URL</strong><code>{redirect}</code><p>Add this exact address to the platform app. Put its client ID and secret in <code>backend/.env</code>, then restart FastAPI.</p>{platform==="x"&&<p>Each X post creation currently costs money. X publishing stays off until you deliberately enable it in the local .env.</p>}{platform==="linkedin"&&<p>LinkedIn may require business verification and app review before posting permission is granted.</p>}</div><div className="modal-actions">{account?.connected?<button className="button button-soft" onClick={onDisconnect}>Disconnect</button>:<button className="button button-primary" disabled={!account?.configured} onClick={()=>window.location.assign(`/api/social/${platform}/connect`)}>{account?.configured?`Continue to ${name} →`:"Add developer app details first"}</button>}<button className="button button-soft" onClick={onClose}>Close</button></div></div></div>;
 }
 
 function Reports({ posts, notify }) {
@@ -344,7 +380,7 @@ function Reports({ posts, notify }) {
 }
 
 function Status({ status }) {
-  const label = { review: "Needs review", approved: "Approved", scheduled: "Scheduled", published: "Published" }[status] || status;
+  const label = { review: "Needs review", approved: "Approved", scheduled: "Scheduled", published: "Published", failed: "Needs attention" }[status] || status;
   return <span className={`status-chip ${status}`}>{label}</span>;
 }
 
