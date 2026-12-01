@@ -1,18 +1,35 @@
-# Clipflow — React + FastAPI video clips
+# Automated Social Videos Schedule
 
-Upload one video, write an edit prompt, and have Claude plan the clip cuts and supported visual settings for review.
+Upload a video, describe the edit you want, and review the rendered clips. React runs the website; FastAPI receives the video; local Whisper transcribes it; Claude plans the edits; FFmpeg renders them.
 
-## Run it on your Mac
+## Before you start (Mac and Windows)
 
-Install FFmpeg once:
+Install these once:
+
+- **Git** to download the project.
+- **Python 3.11 or 3.12** for the backend and local transcription. [Python downloads](https://www.python.org/downloads/).
+- **Node.js 22.12 or newer** for the React website. [Download Node.js](https://nodejs.org/en/download/). Vite's current minimum is Node 20.19 or 22.12.
+- **FFmpeg and ffprobe** for rendering clips. Download FFmpeg from [ffmpeg.org](https://ffmpeg.org/download.html); on Windows, use the linked Windows builds and add the `bin` folder to PATH.
+- An **Anthropic API key** with API billing or credits. The Claude chat subscription by itself does not provide API usage.
+
+Download the project once:
+
+```text
+git clone https://github.com/agarwalkunal946-cmyk/Automated_Social_Videos_schedule.git
+cd Automated_Social_Videos_schedule
+```
+
+## Run on Mac
+
+Install FFmpeg with Homebrew:
 
 ```bash
 brew install ffmpeg
 ```
 
-In Terminal 1, install and start the backend. Python 3.11 or 3.12 is recommended for the local speech-to-text package.
-
 If Python 3.12 is missing, install it with `brew install python@3.12`.
+
+In Terminal 1, set up the backend:
 
 ```bash
 cd backend
@@ -22,41 +39,65 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Open `backend/.env` in a text editor, add the Anthropic API key after `ANTHROPIC_API_KEY=`, then start FastAPI:
+Open `backend/.env` and put your key after `ANTHROPIC_API_KEY=`. Then, still in Terminal 1, start FastAPI:
 
 ```bash
-uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-Keep the API key in `backend/.env`. Do not paste it into this chat, the React app, or a public GitHub repository. A Claude chat subscription and Claude API access are separate; the API key needs API billing enabled.
-
-In Terminal 2, start the React website:
+In Terminal 2, from the project folder, start React:
 
 ```bash
 cd frontend
 npm install
-npm run dev
+npm run dev -- --host 127.0.0.1
 ```
 
-Open `http://127.0.0.1:5173`.
+## Run on Windows (PowerShell)
 
-## Use the video editor
+Install Python, Node.js and FFmpeg first. For FFmpeg, download a Windows build from the [official FFmpeg download page](https://ffmpeg.org/download.html), unzip it, and add its `bin` folder to your Windows **Path**. Close and reopen PowerShell after changing Path.
 
-1. Open **Create content** and upload an MP4, MOV, WEBM, or M4V video.
-2. Type a prompt, for example: `Make 2 square clips about the funniest moments. Use yellow subtitles near the top and keep the full frame visible.`
-3. Click **Edit video**. The first run downloads the Whisper speech model, so it may take longer.
-4. Play each rendered clip in the **Approval queue** and approve or discard it.
+In PowerShell, from the project folder, set up the backend:
 
-## What each part does
+```powershell
+cd backend
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env
+notepad .env
+```
 
-- **React** shows the upload, prompt, and clip review screens.
-- **FastAPI / Python** receives the video and keeps the Anthropic key private.
-- **Whisper running locally** turns the video's speech into words with timestamps. It does not need a second AI API key.
-- **Claude API** receives your prompt, the transcript, and a few sampled video frames. It chooses clip start/end times, supported edit settings, and post text for selected platforms. The full source video stays local; transcript text and sampled frames go to Anthropic's API.
-- **FFmpeg** follows Claude's plan and renders the selected edits. Supported prompt settings are 9:16, 16:9, or square; blurred, cropped, or fitted background; subtitles on/off, color, outline, and top/center/bottom position. The uploaded source is left untouched.
+In Notepad, put your key after `ANTHROPIC_API_KEY=` and save. Then, still in the backend folder, start FastAPI:
 
-Set `WHISPER_MODEL=tiny`, `base`, or `small` in `backend/.env` to trade transcription speed against accuracy. Change `ANTHROPIC_MODEL` if your Anthropic account does not have access to the configured model.
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
 
-## Still separate work
+Open a second PowerShell window, go to the project folder, and start React:
 
-This code creates and previews real clips. Prompts that request unsupported effects (such as adding music, generated footage, or cinematic transitions) are reported as not applied. Social account sign-in, automatic publishing/scheduling, Google Drive import, and real weekly analytics are not connected yet. The current schedule and report screens are prototypes; they do not publish or fetch live performance data.
+```powershell
+cd frontend
+npm install
+npm run dev -- --host 127.0.0.1
+```
+
+If you installed Python 3.11 instead of 3.12, replace `3.12` with `3.11` in the virtual-environment command.
+
+## Open and use the app
+
+- Website: [http://127.0.0.1:5173](http://127.0.0.1:5173)
+- Backend status and API page: [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
+
+In the website, choose **Create content**, upload an MP4, MOV, WEBM or M4V, and type your editing prompt. For example: `Make 2 square clips about the funniest moments. Use yellow subtitles near the top and keep the full frame visible.` Click **Edit video**, then play the results in the **Approval queue**. The first run downloads the Whisper speech model and can take longer.
+
+## What happens to the video
+
+- Whisper transcribes the speech on your computer and adds timestamps.
+- The backend sends your prompt, transcript and a few sampled frames to the Claude API. The full video file stays on your computer.
+- Claude chooses clip times and supported settings. FFmpeg applies the edit and makes the MP4 clips.
+- Supported prompt settings include clip moments/count/duration, 9:16/16:9/square, blurred/cropped/fitted background, and subtitles on/off with color, size, outline and position.
+- If a prompt asks for an unsupported effect, such as new music, generated footage or cinematic transitions, the app reports that it was not applied. Review the result before using it.
+
+Keep the API key in `backend/.env`; do not add it to React code or commit it to GitHub. `.env`, the local Python environment and uploaded videos are excluded from Git. You can choose `WHISPER_MODEL=tiny`, `base` or `small` in `backend/.env` to trade transcription speed against accuracy.
+
+Social account connections, automatic publishing/scheduling, Google Drive import and real weekly analytics are not connected yet. Those screens are prototypes and do not publish posts or fetch live statistics.
