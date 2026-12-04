@@ -589,6 +589,7 @@ async def delete_post(post_id: str, everywhere: bool = False) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Clip not found.")
 
     removed_from: list[str] = []
+    manual: list[str] = []  # platforms whose API can't delete (Instagram): the person deletes it there
     if everywhere:
         errors: list[str] = []
         for platform, result in (post.get("platform_results") or {}).items():
@@ -597,6 +598,8 @@ async def delete_post(post_id: str, everywhere: bool = False) -> dict[str, Any]:
             try:
                 await social.delete_remote(platform, result["external_id"])
                 removed_from.append(platform)
+            except social.ManualDeleteRequired:
+                manual.append(platform)
             except HTTPException as error:
                 errors.append(str(error.detail))
             except Exception as error:
@@ -609,7 +612,7 @@ async def delete_post(post_id: str, everywhere: bool = False) -> dict[str, Any]:
         posts = read_posts()
         write_posts([item for item in posts if item.get("id") != post_id])
     (CLIP_DIR / f"{post_id}.mp4").unlink(missing_ok=True)
-    return {"deleted": True, "removed_from": removed_from}
+    return {"deleted": True, "removed_from": removed_from, "manual": manual}
 
 
 @app.get("/api/uploads")

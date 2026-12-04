@@ -13,7 +13,7 @@ const DETAILS = {
   },
   instagram: {
     tagline: "Reels on your professional account",
-    points: ["Needs a Creator or Business account", "Free Meta API (setup coming soon)", "Captions are already written for Instagram"],
+    points: ["Posts clips as Reels", "Needs a Creator or Business account linked to a Facebook Page", "Free Meta API · reconnect about every 60 days"],
   },
   x: {
     tagline: "Video posts with captions",

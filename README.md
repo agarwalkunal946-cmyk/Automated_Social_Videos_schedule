@@ -11,8 +11,8 @@ Everything runs on your own computer. Editing uses a **free local AI** (Ollama),
 | Calendar, publishing slots, auto-schedule | ✅ Works |
 | **YouTube** publishing (free) | ✅ Works after you connect your channel |
 | **LinkedIn** publishing to your profile (free) | ✅ Works after you connect your account |
-| **X (Twitter)** publishing | 🔒 Coming soon. It's paid per post, so it's switched off |
-| **Instagram** publishing | 🔒 Coming soon |
+| **X (Twitter)** publishing | 🔒 Built, shows *Coming soon* until switched on (paid per post) |
+| **Instagram** Reels publishing | 🔒 Built, shows *Coming soon* until switched on |
 | Views and likes analytics | ❌ Not built yet. Reports show publishing status only |
 
 How it works: **React** runs the website, **FastAPI** (Python) runs the backend, **Whisper** turns speech into text, **Ollama** (free local AI) picks the clips and writes captions, and **FFmpeg** renders the videos.
@@ -219,9 +219,9 @@ LinkedIn posts are published by the backend at the scheduled minute, so **keep y
 
 ---
 
-## 7. X and Instagram (coming soon)
+## 7. Instagram and X (built, switched off for now)
 
-Both show as **Coming soon** and their Connect buttons are disabled. Studio only creates captions for platforms that are switched on, and scheduling skips the rest.
+The code for both is complete, but their Connect buttons show **Coming soon** until you switch them on. Studio only creates captions for platforms that are on, and scheduling skips the rest.
 
 The switch is in `backend/.env`:
 
@@ -229,8 +229,50 @@ The switch is in `backend/.env`:
 ENABLED_PLATFORMS=youtube,linkedin
 ```
 
-- **X** is built but paid: about $0.015 per post, or $0.20 if the post contains a link. To use it later, create an app at [console.x.com](https://console.x.com/) with the callback `http://127.0.0.1:8000/api/social/x/callback` (X doesn't accept `localhost`), add credits, and set `X_CLIENT_ID`, `X_CLIENT_SECRET`, `X_PAID_POSTING_ENABLED=true` and `ENABLED_PLATFORMS=youtube,linkedin,x`.
-- **Instagram** posting isn't built yet. To be ready, switch your Instagram to a **Creator** or **Business** account.
+To turn one on, add it to that list (for example `ENABLED_PLATFORMS=youtube,linkedin,instagram,x`), fill in its keys, and restart the backend.
+
+### Instagram (free)
+
+Clips are posted as **Reels**. The video is uploaded straight from your computer, so it doesn't need a public link. Instagram's API can't schedule posts, so the backend posts at the scheduled minute: keep your computer awake and the backend running.
+
+1. In the Instagram app, open **Settings and activity → Account type and tools → Switch to professional account** and choose **Creator** or **Business**.
+2. Link the Instagram account to a **Facebook Page** (Facebook Page → **Settings → Linked accounts → Instagram**, or Instagram's **Accounts Center**). Create a free Page first if you don't have one.
+3. At [Meta for Developers](https://developers.facebook.com/apps/), create an app of type **Business**. Add the **Instagram** use case and choose **API setup with Facebook login**.
+4. Add this valid OAuth redirect URI: `http://localhost:8000/api/social/instagram/callback`
+5. Make sure the app can request `instagram_basic`, `instagram_content_publish`, `pages_show_list`, `pages_read_engagement` and `business_management`. Keep the app in **Development** mode: as the app's admin you can post to your own account without Meta's App Review.
+6. Copy the **App ID** and **App secret** (App settings → Basic) into `backend/.env`:
+   ```
+   INSTAGRAM_APP_ID=your-app-id
+   INSTAGRAM_APP_SECRET=your-app-secret
+   ```
+   If Meta's dashboard gives you a **Facebook Login for Business configuration ID**, also set `INSTAGRAM_CONFIG_ID` to it.
+7. Add `instagram` to `ENABLED_PLATFORMS`, restart the backend, then open **Accounts → Instagram → Connect** and allow access.
+
+Instagram sign-ins last about 60 days. Instagram's API can't delete posts, so after **Delete everywhere** you delete Instagram copies yourself in the app.
+
+### X / Twitter (paid)
+
+X charges about **$0.015 per post**, or $0.20 if the post contains a link. The app removes links from X captions to keep the lower price.
+
+1. At [console.x.com](https://console.x.com/), create an app. Under **User authentication settings**, choose **Read and write** and **Web App**.
+2. Add the callback `http://127.0.0.1:8000/api/social/x/callback`. X doesn't accept `localhost`.
+3. Copy the **OAuth 2.0 Client ID** and **Client Secret**, and add credits under **Billing**.
+4. In `backend/.env`, set:
+   ```
+   X_CLIENT_ID=your-client-id
+   X_CLIENT_SECRET=your-client-secret
+   X_PAID_POSTING_ENABLED=true
+   ```
+5. Add `x` to `ENABLED_PLATFORMS`, restart the backend, then open **Accounts → X → Connect**.
+
+### Callback URLs
+
+| Platform | Callback URL |
+| --- | --- |
+| YouTube | `http://localhost:8000/api/social/youtube/callback` |
+| LinkedIn | `http://localhost:8000/api/social/linkedin/callback` |
+| Instagram | `http://localhost:8000/api/social/instagram/callback` |
+| X | `http://127.0.0.1:8000/api/social/x/callback` |
 
 ---
 
@@ -254,6 +296,9 @@ ENABLED_PLATFORMS=youtube,linkedin
 | `ENABLED_PLATFORMS` | Platforms whose Connect button and posting are on | `youtube,linkedin` |
 | `GOOGLE_CLIENT_ID` / `_SECRET` | YouTube app keys | empty |
 | `LINKEDIN_CLIENT_ID` / `_SECRET` | LinkedIn app keys | empty |
+| `INSTAGRAM_APP_ID` / `_SECRET` | Meta app keys for Instagram | empty |
+| `INSTAGRAM_CONFIG_ID` | Only if your Meta app uses Facebook Login for Business configurations | empty |
+| `META_GRAPH_VERSION` | Meta Graph API version | `v24.0` |
 | `X_CLIENT_ID` / `_SECRET`, `X_PAID_POSTING_ENABLED` | X app keys and paid-posting switch | empty / `false` |
 | `PUBLIC_BASE_URL` | Backend address used in sign-in callbacks | `http://localhost:8000` |
 | `FRONTEND_URL` | Where you return after signing in | `http://127.0.0.1:5173` |

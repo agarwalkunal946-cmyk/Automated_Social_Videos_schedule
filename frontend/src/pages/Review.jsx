@@ -199,6 +199,7 @@ function ReviewCard({ post, app }) {
 function DeleteModal({ post, remote, accounts, onClose, onDelete }) {
   const [busy, setBusy] = useState("");
   const youtubeBlocked = remote.some(([key]) => key === "youtube") && !accounts?.youtube?.can_delete;
+  const instagramManual = remote.some(([key]) => key === "instagram");
   const goesLiveLater = post.status === "scheduled" && post.scheduled_at && new Date(post.scheduled_at) > new Date();
 
   async function run(everywhere) {
@@ -236,6 +237,7 @@ function DeleteModal({ post, remote, accounts, onClose, onDelete }) {
       </div>
       <ul className="sched-notes">
         <li><Icon name="trash" size={15} /><span><strong>Delete everywhere</strong> removes it from {remote.map(([key]) => PLATFORMS[key]?.name).join(" and ")} and from this app.</span></li>
+        {instagramManual && <li><PlatformLogo platform="instagram" size={15} /><span>Instagram doesn't let apps delete posts, so delete it in the Instagram app yourself.</span></li>}
         <li><Icon name="info" size={15} /><span><strong>App only</strong> keeps it on {remote.map(([key]) => PLATFORMS[key]?.name).join(" and ")}{goesLiveLater ? " and it will still go live at its scheduled time" : ""}.</span></li>
       </ul>
       {youtubeBlocked && (

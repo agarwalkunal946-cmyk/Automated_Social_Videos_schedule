@@ -25,10 +25,15 @@ export const SETUP = {
     ],
   },
   instagram: {
-    env: [],
+    env: ["INSTAGRAM_APP_ID", "INSTAGRAM_APP_SECRET"],
     console: "https://developers.facebook.com/apps/",
     consoleName: "Meta for Developers",
-    steps: ["Instagram posting is coming soon. Switch your Instagram to a Creator or Business account so it's ready."],
+    steps: [
+      "Switch Instagram to a Creator or Business account and link it to a Facebook Page.",
+      "Create a Business app at Meta for Developers and add Instagram with “API setup with Facebook login”.",
+      "Add the callback URL below as a valid OAuth redirect URI. Keep the app in Development mode for your own account.",
+      "Copy the App ID and App secret (App settings → Basic) into backend/.env.",
+    ],
   },
   x: {
     env: ["X_CLIENT_ID", "X_CLIENT_SECRET"],

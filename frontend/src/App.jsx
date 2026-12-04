@@ -264,6 +264,9 @@ export default function App() {
       setPosts((current) => current.filter((item) => item.id !== post.id));
       const where = (result?.removed_from || []).map((key) => PLATFORMS[key]?.name).join(" and ");
       notify(where ? `Deleted from ${where} and the app.` : "Clip deleted.", "success");
+      if (result?.manual?.length) {
+        notify(`Delete it from ${result.manual.map((key) => PLATFORMS[key]?.name).join(" and ")} yourself: that app doesn't allow deleting posts.`, "info");
+      }
       return true;
     } catch (error) {
       notify(error.message, "error");

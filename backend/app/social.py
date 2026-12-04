@@ -66,13 +66,13 @@ def _write_accounts(accounts: dict[str, dict[str, Any]]) -> None:
     temporary.replace(TOKENS_FILE)
 
 
-OAUTH_PROVIDERS = ("youtube", "x", "linkedin")
+OAUTH_PROVIDERS = ("youtube", "x", "linkedin", "instagram")
 ALL_PLATFORMS = ("youtube", "linkedin", "x", "instagram")
 NAMES = {"youtube": "YouTube", "linkedin": "LinkedIn", "x": "X", "instagram": "Instagram"}
 
 
 def enabled_platforms() -> set[str]:
-    """Platforms whose Connect button and publishing are switched on (Instagram sign-in isn't built yet)."""
+    """Platforms whose Connect button and publishing are switched on (ENABLED_PLATFORMS in .env)."""
     raw = os.getenv("ENABLED_PLATFORMS", "youtube,linkedin")
     return {item.strip().lower() for item in raw.split(",") if item.strip()} & set(OAUTH_PROVIDERS)
 
@@ -99,6 +99,7 @@ def _credentials(provider: str) -> tuple[str, str]:
         "youtube": ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"),
         "x": ("X_CLIENT_ID", "X_CLIENT_SECRET"),
         "linkedin": ("LINKEDIN_CLIENT_ID", "LINKEDIN_CLIENT_SECRET"),
+        "instagram": ("INSTAGRAM_APP_ID", "INSTAGRAM_APP_SECRET"),
     }
     key_names = names[provider]
     client_id, client_secret = (os.getenv(name, "").strip() for name in key_names)
@@ -134,7 +135,18 @@ def _scopes(provider: str) -> str:
                 "https://www.googleapis.com/auth/userinfo.profile")
     if provider == "x":
         return "tweet.read tweet.write users.read media.write offline.access"
+    if provider == "instagram":
+        # Instagram API with Facebook Login: the Instagram professional account must be linked to a Facebook Page.
+        return "instagram_basic,instagram_content_publish,pages_show_list,pages_read_engagement,business_management"
     return "openid profile w_member_social"
+
+
+def _graph() -> str:
+    return f"https://graph.facebook.com/{os.getenv('META_GRAPH_VERSION', 'v24.0').strip() or 'v24.0'}"
+
+
+class ManualDeleteRequired(Exception):
+    """The platform doesn't let apps delete posts, so the person has to delete it there."""
 
 
 YOUTUBE_DELETE_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"
@@ -145,7 +157,7 @@ def _can_delete(provider: str, token: dict[str, Any] | None) -> bool:
         return False
     if provider == "youtube":
         return YOUTUBE_DELETE_SCOPE in str(token.get("scope", "")).split()
-    return provider == "linkedin"
+    return provider in {"linkedin", "x"}  # Instagram's API has no delete
 
 
 def _public_status(accounts: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -155,17 +167,18 @@ def _public_status(accounts: dict[str, dict[str, Any]]) -> dict[str, Any]:
         "youtube": ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"),
         "x": ("X_CLIENT_ID", "X_CLIENT_SECRET"),
         "linkedin": ("LINKEDIN_CLIENT_ID", "LINKEDIN_CLIENT_SECRET"),
+        "instagram": ("INSTAGRAM_APP_ID", "INSTAGRAM_APP_SECRET"),
     }
 
     def note(provider: str) -> str:
-        if provider == "instagram":
-            return "Coming soon. Instagram posting isn't switched on yet."
         if provider not in enabled:
             return f"Coming soon. {NAMES[provider]} posting is switched off for now."
         if provider == "x" and not x_allowed:
             return "X charges for API post creation. Enable X_PAID_POSTING_ENABLED only after adding billing credits."
         if provider == "linkedin":
             return "LinkedIn sign-in lasts about 60 days. Reconnect here when it expires."
+        if provider == "instagram":
+            return "Posts as Reels from your professional account. Sign-in lasts about 60 days."
         return ""
 
     return {
@@ -191,7 +204,7 @@ async def accounts_status() -> dict[str, Any]:
 
 @router.get("/{provider}/connect")
 async def connect(provider: str) -> RedirectResponse:
-    if provider not in {"youtube", "x", "linkedin"}:
+    if provider not in OAUTH_PROVIDERS:
         raise HTTPException(status_code=404, detail="This platform is not supported.")
     if provider not in enabled_platforms():
         raise HTTPException(status_code=403, detail=f"{NAMES[provider]} is switched off for now.")
@@ -224,6 +237,16 @@ async def connect(provider: str) -> RedirectResponse:
             "code_challenge_method": "S256",
         }
         url = "https://x.com/i/oauth2/authorize?" + urlencode(params)
+    elif provider == "instagram":
+        params = {"client_id": client_id, "redirect_uri": redirect_uri, "state": state, "response_type": "code"}
+        # Business-type Meta apps may use Facebook Login for Business, which takes a configuration ID instead of scopes.
+        config_id = os.getenv("INSTAGRAM_CONFIG_ID", "").strip()
+        if config_id:
+            params["config_id"] = config_id
+        else:
+            params["scope"] = _scopes(provider)
+        version = _graph().rsplit("/", 1)[-1]
+        url = f"https://www.facebook.com/{version}/dialog/oauth?" + urlencode(params)
     else:
         params = {
             "response_type": "code",
@@ -246,6 +269,8 @@ async def _exchange_code(provider: str, code: str, flow: dict[str, Any]) -> dict
                 data={"code": code, "client_id": client_id, "client_secret": client_secret,
                       "redirect_uri": redirect_uri, "grant_type": "authorization_code"},
             )
+        elif provider == "instagram":
+            return await _instagram_exchange(client, code, client_id, client_secret, redirect_uri)
         elif provider == "x":
             response = await client.post(
                 "https://api.x.com/2/oauth2/token",
@@ -260,7 +285,7 @@ async def _exchange_code(provider: str, code: str, flow: dict[str, Any]) -> dict
                       "client_secret": client_secret, "redirect_uri": redirect_uri},
             )
         if response.is_error:
-            raise HTTPException(status_code=502, detail=f"{provider.title()} sign-in failed. Check the app settings and redirect URL, then retry.")
+            raise HTTPException(status_code=502, detail=f"{NAMES[provider]} sign-in failed. Check the app settings and redirect URL, then retry.")
         token = response.json()
         token["expires_at"] = int(time.time()) + int(token.get("expires_in", 3600))
         token["client_id"] = client_id
@@ -290,6 +315,40 @@ async def _exchange_code(provider: str, code: str, flow: dict[str, Any]) -> dict
     return token
 
 
+async def _instagram_exchange(client: httpx.AsyncClient, code: str, client_id: str, client_secret: str, redirect_uri: str) -> dict[str, Any]:
+    """Facebook Login code → long-lived user token → the Instagram professional account linked to a Page."""
+    short = await client.get(f"{_graph()}/oauth/access_token", params={
+        "client_id": client_id, "client_secret": client_secret, "redirect_uri": redirect_uri, "code": code,
+    })
+    if short.is_error:
+        raise HTTPException(status_code=502, detail="Instagram sign-in failed. Check the Meta app ID, secret and redirect URL, then retry.")
+    long_lived = await client.get(f"{_graph()}/oauth/access_token", params={
+        "grant_type": "fb_exchange_token", "client_id": client_id, "client_secret": client_secret,
+        "fb_exchange_token": short.json()["access_token"],
+    })
+    token = long_lived.json() if long_lived.is_success else short.json()
+    pages = await client.get(f"{_graph()}/me/accounts", params={
+        "fields": "id,name,instagram_business_account{id,username}", "access_token": token["access_token"],
+    })
+    linked = [page for page in (pages.json().get("data", []) if pages.is_success else []) if page.get("instagram_business_account")]
+    if not linked:
+        raise HTTPException(
+            status_code=400,
+            detail="No Instagram professional account was found. Switch Instagram to a Creator or Business account, link it to your Facebook Page, then connect again.",
+        )
+    account = linked[0]["instagram_business_account"]
+    username = account.get("username", "")
+    return {
+        "access_token": token["access_token"],
+        # Long-lived user tokens last about 60 days; Meta doesn't always send expires_in.
+        "expires_at": int(time.time()) + int(token.get("expires_in") or 59 * 86400),
+        "ig_user_id": account["id"],
+        "page_id": linked[0].get("id", ""),
+        "client_id": client_id,
+        "display_name": f"@{username}" if username else linked[0].get("name", "Instagram account"),
+    }
+
+
 @router.get("/{provider}/callback")
 async def callback(
     provider: str,
@@ -297,7 +356,7 @@ async def callback(
     state: str | None = Query(default=None),
     error: str | None = Query(default=None),
 ) -> RedirectResponse:
-    if provider not in {"youtube", "x", "linkedin"}:
+    if provider not in OAUTH_PROVIDERS:
         raise HTTPException(status_code=404, detail="This platform is not supported.")
     if error:
         return RedirectResponse(f"{_frontend_url()}/?connect=cancelled")
@@ -317,7 +376,7 @@ async def callback(
 
 @router.delete("/{provider}")
 async def disconnect(provider: str) -> dict[str, bool]:
-    if provider not in {"youtube", "x", "linkedin"}:
+    if provider not in OAUTH_PROVIDERS:
         raise HTTPException(status_code=404, detail="This platform is not supported.")
     async with _token_lock:
         values = _read_accounts()
@@ -331,12 +390,12 @@ async def _token(provider: str) -> dict[str, Any]:
         accounts = _read_accounts()
         token = accounts.get(provider)
         if not token:
-            raise HTTPException(status_code=409, detail=f"Connect {provider.title()} first.")
+            raise HTTPException(status_code=409, detail=f"Connect {NAMES.get(provider, provider)} first.")
     if int(token.get("expires_at", 0)) > int(time.time()) + 120:
         return token
     refresh = token.get("refresh_token")
     if not refresh:
-        raise HTTPException(status_code=401, detail=f"{provider.title()} sign-in expired. Disconnect and connect it again.")
+        raise HTTPException(status_code=401, detail=f"{NAMES.get(provider, provider)} sign-in expired. Disconnect and connect it again.")
     if provider == "youtube":
         payload = {"client_id": token["client_id"], "client_secret": token["client_secret"],
                    "refresh_token": refresh, "grant_type": "refresh_token"}
@@ -427,14 +486,16 @@ async def _x_publish(post: dict[str, Any], clip_path: Path) -> dict[str, str]:
         deadline = time.monotonic() + 300
         while processing.get("state") in {"pending", "in_progress"} and time.monotonic() < deadline:
             await asyncio.sleep(min(max(int(processing.get("check_after_secs", 2)), 1), 10))
-            status_response = await client.get("https://api.x.com/2/media/upload", headers=headers, params={"media_id": media_id})
+            status_response = await client.get("https://api.x.com/2/media/upload", headers=headers,
+                                               params={"command": "STATUS", "media_id": media_id})
             _safe_error(status_response, "X media processing")
             processing = status_response.json().get("data", {}).get("processing_info", {})
         if processing.get("state") == "failed":
             raise RuntimeError("X could not process this video. Check the clip format and size.")
         if processing.get("state") in {"pending", "in_progress"}:
             raise RuntimeError("X is still processing this video. It was not posted; check the queue before retrying.")
-        copy = str(post.get("copy", {}).get("x", ""))[:280]
+        # Posts that contain a link cost more on X, so links are left out of the caption.
+        copy = re.sub(r"\s*https?://\S+", "", str(post.get("copy", {}).get("x", ""))).strip()[:280]
         published = await client.post("https://api.x.com/2/tweets", headers=headers, json={
             "text": copy, "media": {"media_ids": [media_id]},
         })
@@ -507,6 +568,55 @@ async def _linkedin_publish(post: dict[str, Any], clip_path: Path) -> dict[str, 
     return {"status": "published", "external_id": post_id, "url": f"https://www.linkedin.com/feed/update/{post_id}/" if post_id else ""}
 
 
+async def _instagram_publish(post: dict[str, Any], clip_path: Path) -> dict[str, str]:
+    """Publish a Reel. The video is uploaded from this computer (resumable upload), so no public link is needed."""
+    token = await _token("instagram")
+    ig_user = token.get("ig_user_id")
+    if not ig_user:
+        raise RuntimeError("Instagram account ID is missing. Disconnect and connect Instagram again.")
+    access = token["access_token"]
+    caption = str(post.get("copy", {}).get("instagram", ""))[:2200]
+    size = clip_path.stat().st_size
+    async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=20)) as client:
+        created = await client.post(f"{_graph()}/{ig_user}/media", data={
+            "media_type": "REELS", "upload_type": "resumable", "caption": caption,
+            "share_to_feed": "true", "access_token": access,
+        })
+        _safe_error(created, "Instagram")
+        info = created.json()
+        container = info.get("id")
+        if not container:
+            raise RuntimeError("Instagram did not return an upload ID.")
+        upload_uri = info.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{_graph().rsplit('/', 1)[-1]}/{container}"
+        content = await asyncio.to_thread(clip_path.read_bytes)
+        uploaded = await client.post(upload_uri, content=content, headers={
+            "Authorization": f"OAuth {access}", "offset": "0", "file_size": str(size),
+        })
+        _safe_error(uploaded, "Instagram upload")
+        status = ""
+        deadline = time.monotonic() + 600
+        while time.monotonic() < deadline:
+            check = await client.get(f"{_graph()}/{container}", params={"fields": "status_code,status", "access_token": access})
+            _safe_error(check, "Instagram processing")
+            status = check.json().get("status_code", "")
+            if status == "FINISHED":
+                break
+            if status in {"ERROR", "EXPIRED"}:
+                raise RuntimeError(f"Instagram could not process this video ({check.json().get('status') or status}).")
+            await asyncio.sleep(5)
+        if status != "FINISHED":
+            raise RuntimeError("Instagram is still processing this video. It was not posted; schedule it again in a few minutes.")
+        published = await client.post(f"{_graph()}/{ig_user}/media_publish", data={"creation_id": container, "access_token": access})
+        _safe_error(published, "Instagram publish")
+        media_id = published.json().get("id", "")
+        permalink = ""
+        if media_id:
+            details = await client.get(f"{_graph()}/{media_id}", params={"fields": "permalink", "access_token": access})
+            if details.is_success:
+                permalink = details.json().get("permalink", "")
+    return {"status": "published", "external_id": media_id, "url": permalink}
+
+
 async def delete_remote(platform: str, external_id: str) -> None:
     """Delete a video or post this app published. A copy that is already gone counts as deleted."""
     if platform == "youtube":
@@ -531,6 +641,13 @@ async def delete_remote(platform: str, external_id: str) -> None:
                 headers={"Authorization": f"Bearer {token['access_token']}", "Linkedin-Version": version,
                          "X-Restli-Protocol-Version": "2.0.0"},
             )
+    elif platform == "x":
+        token = await _token("x")
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.delete(f"https://api.x.com/2/tweets/{external_id}",
+                                           headers={"Authorization": f"Bearer {token['access_token']}"})
+    elif platform == "instagram":
+        raise ManualDeleteRequired("Instagram doesn't let apps delete posts. Delete it in the Instagram app.")
     else:
         raise RuntimeError(f"Deleting from {NAMES.get(platform, platform)} isn't supported.")
     if response.status_code == 404:
@@ -555,6 +672,8 @@ async def publish_due(platform: str, post: dict[str, Any], clip_path: Path) -> d
         return await _x_publish(post, clip_path)
     if platform == "linkedin":
         return await _linkedin_publish(post, clip_path)
+    if platform == "instagram":
+        return await _instagram_publish(post, clip_path)
     raise RuntimeError(f"{platform.title()} is scheduled directly when you save the schedule.")
 
 
