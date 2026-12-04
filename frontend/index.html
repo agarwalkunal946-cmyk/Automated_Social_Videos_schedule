@@ -1,13 +1,20 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#f6f7fb" />
-    <title>Clipflow — video to everywhere</title>
+    <meta name="theme-color" content="#09090c" />
+    <title>Clipflow — one video, everywhere</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23c6f25a'/%3E%3Cpath d='M7 6.5v11l5.5-3.4M12.5 10l4.5 2.5' fill='none' stroke='%230d1203' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@500;700&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
+    <script>
+      try {
+        var saved = JSON.parse(localStorage.getItem("clipflow.ui") || "{}");
+        if (saved.theme) document.documentElement.dataset.theme = saved.theme;
+      } catch (e) {}
+    </script>
   </head>
   <body>
     <div id="root"></div>

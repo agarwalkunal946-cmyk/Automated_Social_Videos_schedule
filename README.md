@@ -1,142 +1,286 @@
-# Automated Social Videos Schedule
+# Clipflow — Automated Social Videos Schedule
 
-Upload a video, describe the edit you want, and review the rendered clips. React runs the website; FastAPI receives the video; local Whisper transcribes it; Claude plans the edits; FFmpeg renders them.
+Upload one video, describe the edit in plain words, and Clipflow cuts it into short clips with burned-in captions, writes a caption for each platform, and schedules the clips to your social accounts.
 
-## Before you start (Mac and Windows)
+Everything runs on your own computer. Editing uses a **free local AI** (Ollama), so there is **no paid AI service and no AI API key**.
 
-Install these once:
+| Feature | Status |
+| --- | --- |
+| Upload a video, AI picks the best moments, clips with captions (9:16 / 1:1 / 16:9) | ✅ Works |
+| Review queue: watch clips, edit captions, approve, delete | ✅ Works |
+| Calendar, publishing slots, auto-schedule | ✅ Works |
+| **YouTube** publishing (free) | ✅ Works after you connect your channel |
+| **LinkedIn** publishing to your profile (free) | ✅ Works after you connect your account |
+| **X (Twitter)** publishing | 🔒 Coming soon. It's paid per post, so it's switched off |
+| **Instagram** publishing | 🔒 Coming soon |
+| Views and likes analytics | ❌ Not built yet. Reports show publishing status only |
 
-- **Git** to download the project.
-- **Python 3.11 or 3.12** for the backend and local transcription. [Python downloads](https://www.python.org/downloads/).
-- **Node.js 22.12 or newer** for the React website. [Download Node.js](https://nodejs.org/en/download/). Vite's current minimum is Node 20.19 or 22.12.
-- **FFmpeg and ffprobe** for rendering clips. Download FFmpeg from [ffmpeg.org](https://ffmpeg.org/download.html); on Windows, use the linked Windows builds and add the `bin` folder to PATH.
-- An **Anthropic API key** with API billing or credits. The Claude chat subscription by itself does not provide API usage.
+How it works: **React** runs the website, **FastAPI** (Python) runs the backend, **Whisper** turns speech into text, **Ollama** (free local AI) picks the clips and writes captions, and **FFmpeg** renders the videos.
 
-Download the project once:
+---
 
-```text
-git clone https://github.com/agarwalkunal946-cmyk/Automated_Social_Videos_schedule.git
-cd Automated_Social_Videos_schedule
-```
+## 1. Install the tools (one time)
 
-## Run on Mac
+You need:
 
-Install FFmpeg with Homebrew:
+| Tool | Why | Version |
+| --- | --- | --- |
+| Git | download the project | any |
+| Python | backend, speech-to-text | **3.11 or 3.12** |
+| Node.js | website | **20.19+ or 22.12+** |
+| FFmpeg (with ffprobe) | cutting and rendering video | any recent |
+| Ollama | free local AI editor | any recent (optional but recommended) |
 
-```bash
-brew install ffmpeg
-```
+### Mac
 
-If Python 3.12 is missing, install it with `brew install python@3.12`.
-
-In Terminal 1, set up the backend:
-
-```bash
-cd backend
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env
-```
-
-Open `backend/.env` and put your key after `ANTHROPIC_API_KEY=`. Then, still in Terminal 1, start FastAPI:
+Install [Homebrew](https://brew.sh) first if you don't have it, then in Terminal:
 
 ```bash
-uvicorn app.main:app --host 127.0.0.1 --port 8000
+brew install git python@3.12 node ffmpeg ollama
+brew services start ollama
+ollama pull qwen2.5:3b
 ```
 
-In Terminal 2, from the project folder, start React:
+`brew services start ollama` keeps the AI running in the background, including after a restart. `ollama pull` downloads the free model (about 2 GB).
 
-```bash
-cd frontend
-npm install
-npm run dev -- --host 127.0.0.1
-```
+### Windows
 
-## Run on Windows (PowerShell)
-
-Install Python, Node.js and FFmpeg first. For FFmpeg, download a Windows build from the [official FFmpeg download page](https://ffmpeg.org/download.html), unzip it, and add its `bin` folder to your Windows **Path**. Close and reopen PowerShell after changing Path.
-
-In PowerShell, from the project folder, set up the backend:
+Open **PowerShell** and run:
 
 ```powershell
+winget install -e --id Git.Git
+winget install -e --id Python.Python.3.12
+winget install -e --id OpenJS.NodeJS.LTS
+winget install -e --id Gyan.FFmpeg
+winget install -e --id Ollama.Ollama
+```
+
+**Close PowerShell and open it again** so the new commands are found, then download the AI model:
+
+```powershell
+ollama pull qwen2.5:3b
+```
+
+No `winget`? Download them from the official sites instead: [Git](https://git-scm.com/download/win), [Python](https://www.python.org/downloads/) (tick **Add python.exe to PATH**), [Node.js](https://nodejs.org/en/download/), [FFmpeg](https://ffmpeg.org/download.html) (unzip it and add its `bin` folder to your **Path**), and [Ollama](https://ollama.com/download).
+
+Check everything is installed (Mac or Windows):
+
+```text
+git --version
+python --version        (Mac: python3.12 --version)
+node --version
+ffmpeg -version
+ollama --version
+```
+
+---
+
+## 2. Download and set up the project (one time)
+
+### Mac (Terminal)
+
+```bash
+git clone https://github.com/agarwalkunal946-cmyk/Automated_Social_Videos_schedule.git
+cd Automated_Social_Videos_schedule
+
+cd backend
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+cp .env.example .env
+
+cd ../frontend
+npm install
+```
+
+### Windows (PowerShell)
+
+```powershell
+git clone https://github.com/agarwalkunal946-cmyk/Automated_Social_Videos_schedule.git
+cd Automated_Social_Videos_schedule
+
 cd backend
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 Copy-Item .env.example .env
-notepad .env
+
+cd ..\frontend
+npm install
 ```
 
-In Notepad, put your key after `ANTHROPIC_API_KEY=` and save. Then, still in the backend folder, start FastAPI:
+If you installed Python 3.11, use `python3.11` (Mac) or `py -3.11` (Windows) instead.
+
+---
+
+## 3. Start the app (every time)
+
+You need **two terminal windows**, one for the backend and one for the website. Keep both open while you use the app.
+
+### Mac
+
+Terminal 1, the backend:
+
+```bash
+cd Automated_Social_Videos_schedule/backend
+.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+Terminal 2, the website:
+
+```bash
+cd Automated_Social_Videos_schedule/frontend
+npm run dev
+```
+
+### Windows
+
+PowerShell 1, the backend:
 
 ```powershell
+cd Automated_Social_Videos_schedule\backend
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-Open a second PowerShell window, go to the project folder, and start React:
+PowerShell 2, the website:
 
 ```powershell
-cd frontend
-npm install
-npm run dev -- --host 127.0.0.1
+cd Automated_Social_Videos_schedule\frontend
+npm run dev
 ```
 
-If you installed Python 3.11 instead of 3.12, replace `3.12` with `3.11` in the virtual-environment command.
+Then open **http://127.0.0.1:5173** in your browser. You can check the backend's API page at http://127.0.0.1:8000/docs.
 
-## Open and use the app
+These commands call Python inside `.venv` directly, so you don't need to "activate" anything first.
 
-- Website: [http://127.0.0.1:5173](http://127.0.0.1:5173)
-- Backend status and API page: [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
+---
 
-In the website, choose **Create content**, upload an MP4, MOV, WEBM or M4V, and type your editing prompt. For example: `Make 2 square clips about the funniest moments. Use yellow subtitles near the top and keep the full frame visible.` Click **Edit video**, then play the results in the **Approval queue**. The first run downloads the Whisper speech model and can take longer.
+## 4. Make your first clips
 
-## What happens to the video
+1. Open **Studio** (or press `N`) and click the drop box, or drag a video onto it. MP4, MOV, WEBM and M4V files up to 2 GB work. Use a video where someone speaks clearly: the AI finds moments by listening.
+2. Describe the edit, or pick a recipe like *Viral hooks*. Example:
+   `Find the 3 most useful moments. Start each clip right on the main point and keep each clip under 45 seconds.`
+3. Choose the number of clips, the format (9:16 for Shorts), and the caption color and position.
+4. Under **Publish to**, tick the platforms you've connected (YouTube, LinkedIn).
+5. Click **Edit video with AI**. The right panel shows each step live. A 5-minute video takes about 2–3 minutes. The very first run also downloads the speech model.
+6. In the **Review queue**, watch each clip, edit the caption for each platform, and click **Approve**.
+7. Click **Next free slot**, or **Pick time…** to choose a date and time.
 
-- Whisper transcribes the speech on your computer and adds timestamps.
-- The backend sends your prompt, transcript and a few sampled frames to the Claude API. The full video file stays on your computer.
-- Claude chooses clip times and supported settings. FFmpeg applies the edit and makes the MP4 clips.
-- Supported prompt settings include clip moments/count/duration, 9:16/16:9/square, blurred/cropped/fitted background, and subtitles on/off with color, size, outline and position.
-- If a prompt asks for an unsupported effect, such as new music, generated footage or cinematic transitions, the app reports that it was not applied. Review the result before using it.
+The top-right badge shows which editor is active: **Local AI · qwen2.5:3b** when Ollama is running, or **Built-in editor** when it isn't. The built-in editor still makes clips and captions, just less cleverly.
 
-Keep the API key in `backend/.env`; do not add it to React code or commit it to GitHub. `.env`, the local Python environment and uploaded videos are excluded from Git. You can choose `WHISPER_MODEL=tiny`, `base` or `small` in `backend/.env` to trade transcription speed against accuracy.
+---
 
-Google Drive import and live social analytics are not connected yet. Publishing needs each platform's developer app setup described below.
+## 5. Connect YouTube (free)
 
-## Connect YouTube, X and LinkedIn
+1. Go to [Google Cloud Console](https://console.cloud.google.com/) and sign in with the Google account that owns your channel.
+2. Create a project (for example `Clipflow`).
+3. **APIs & Services → Library**: search **YouTube Data API v3** and click **Enable**.
+4. **Google Auth Platform** (the OAuth consent screen): click **Get started**, enter an app name and your email, and choose **External** as the audience.
+5. **Audience → Test users**: add your channel's Gmail address.
+6. **Clients → Create client**:
+   - Application type: **Web application**
+   - Authorised JavaScript origins: leave empty
+   - Authorised redirect URI: `http://localhost:8000/api/social/youtube/callback`
+7. Copy the **Client ID** and **Client secret** into `backend/.env`:
+   ```
+   GOOGLE_CLIENT_ID=your-client-id
+   GOOGLE_CLIENT_SECRET=your-client-secret
+   ```
+8. Restart the backend (press `Ctrl + C` in its terminal and start it again).
+9. In the website, open **Accounts → YouTube → Connect**. Google shows "Google hasn't verified this app": click **Advanced → Go to Clipflow**. It's your own app. Then click **Allow**.
+10. Once it works, go back to **Google Auth Platform → Audience** and click **Publish app**. In Testing mode Google signs you out every 7 days.
 
-The app now has OAuth sign-in and a real publishing queue for these three platforms. You still need to create developer apps in your own platform accounts; this project cannot connect accounts until those app credentials are added.
+When you schedule a clip, the app uploads it to YouTube right away as **private** with a release time. YouTube publishes it at that time, even if your computer is off.
 
-In `backend/.env`, fill in the provider client IDs and secrets. Never put these values in React, GitHub, or a message/chat. In each provider app, register the matching callback below exactly:
+Tip: in YouTube Studio, open **Settings → Channel → Advanced settings** and set your channel's audience (for example "not made for kids"), so uploads don't wait on that question.
 
-| Platform | Callback URL |
+---
+
+## 6. Connect LinkedIn (free)
+
+1. Go to [LinkedIn Developers → Create app](https://www.linkedin.com/developers/apps/new).
+2. Fill in the app name and upload any square logo.
+3. **LinkedIn Page**: a personal profile isn't allowed here. Type `Default` and choose **Default Company Page for Individual Developer**. If that option isn't offered, create a free LinkedIn Page for yourself and pick it. This can't be changed later, but posts still go to **your personal profile**.
+4. Accept the terms and click **Create app**.
+5. **Products** tab: click **Request access** on these two products only. Both are free and granted right away:
+   - **Share on LinkedIn**
+   - **Sign In with LinkedIn using OpenID Connect**
+6. **Auth** tab:
+   - Under **Authorized redirect URLs**, add `http://localhost:8000/api/social/linkedin/callback`
+   - Check that **OAuth 2.0 scopes** lists `openid`, `profile` and `w_member_social`
+   - Copy the **Client ID** and **Primary Client Secret** into `backend/.env`:
+     ```
+     LINKEDIN_CLIENT_ID=your-client-id
+     LINKEDIN_CLIENT_SECRET=your-client-secret
+     ```
+7. Restart the backend, then open **Accounts → LinkedIn → Connect** and click **Allow**.
+
+If you chose LinkedIn's default developer page, the **Verify** button on the Settings tab says "You are not authorized to verify this app". That's expected and you can ignore it.
+
+LinkedIn posts are published by the backend at the scheduled minute, so **keep your computer awake and the backend running** at that time. LinkedIn sign-ins last about 60 days. After that, click Connect again.
+
+---
+
+## 7. X and Instagram (coming soon)
+
+Both show as **Coming soon** and their Connect buttons are disabled. Studio only creates captions for platforms that are switched on, and scheduling skips the rest.
+
+The switch is in `backend/.env`:
+
+```
+ENABLED_PLATFORMS=youtube,linkedin
+```
+
+- **X** is built but paid: about $0.015 per post, or $0.20 if the post contains a link. To use it later, create an app at [console.x.com](https://console.x.com/) with the callback `http://127.0.0.1:8000/api/social/x/callback` (X doesn't accept `localhost`), add credits, and set `X_CLIENT_ID`, `X_CLIENT_SECRET`, `X_PAID_POSTING_ENABLED=true` and `ENABLED_PLATFORMS=youtube,linkedin,x`.
+- **Instagram** posting isn't built yet. To be ready, switch your Instagram to a **Creator** or **Business** account.
+
+---
+
+## 8. Scheduling, auto-schedule and deleting
+
+- **Calendar → Publishing slots**: pick the days and times you want to post (default: every day at 10:00 and 18:00).
+- Turn on **Auto-schedule new clips**: new edits skip review and fill the next free slots, one clip per slot. Each platform a clip targets must be connected, otherwise the clips wait in the Review queue.
+- **Auto-schedule approved** in the Review queue does the same for clips you've already approved.
+- **Delete a clip** (Review queue → Delete): if the clip is already on YouTube or LinkedIn, you can choose **Delete everywhere** or **App only**. Deleting from YouTube needs the "manage your YouTube videos" permission. If you connected YouTube before this was added, disconnect and connect YouTube once.
+- **Delete an uploaded video** (Studio → Your uploads → 🗑️ → click again to confirm) frees disk space. Clips you already made from it are kept.
+
+---
+
+## 9. Settings (`backend/.env`)
+
+| Setting | What it does | Default |
+| --- | --- | --- |
+| `AI_PROVIDER` | `auto` (Ollama if running, else built-in), `ollama`, or `builtin` | `auto` |
+| `OLLAMA_MODEL` | Free AI model. `qwen2.5:7b` writes better captions (about 4.7 GB) | `qwen2.5:3b` |
+| `WHISPER_MODEL` | Speech-to-text size: `tiny` (fast), `base`, `small` (accurate) | `base` |
+| `ENABLED_PLATFORMS` | Platforms whose Connect button and posting are on | `youtube,linkedin` |
+| `GOOGLE_CLIENT_ID` / `_SECRET` | YouTube app keys | empty |
+| `LINKEDIN_CLIENT_ID` / `_SECRET` | LinkedIn app keys | empty |
+| `X_CLIENT_ID` / `_SECRET`, `X_PAID_POSTING_ENABLED` | X app keys and paid-posting switch | empty / `false` |
+| `PUBLIC_BASE_URL` | Backend address used in sign-in callbacks | `http://localhost:8000` |
+| `FRONTEND_URL` | Where you return after signing in | `http://127.0.0.1:5173` |
+| `LINKEDIN_API_VERSION` | LinkedIn API version (`YYYYMM`). Update it when LinkedIn retires old versions | `202611` |
+
+Restart the backend after changing `.env`. **Never share these keys** in chat, screenshots or GitHub. `.env` is already excluded from Git.
+
+---
+
+## 10. Troubleshooting
+
+| Problem | Fix |
 | --- | --- |
-| YouTube | `http://localhost:8000/api/social/youtube/callback` |
-| X | `http://localhost:8000/api/social/x/callback` |
-| LinkedIn | `http://localhost:8000/api/social/linkedin/callback` |
+| `command not found: uvicorn`, or Python errors after you moved or renamed the project folder | Use the start commands in section 3, which call `.venv` Python directly. If it still fails, rebuild the environment. Mac: `rm -rf .venv && python3.12 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt`. Windows: `Remove-Item -Recurse -Force .venv` then repeat the setup commands in section 2 |
+| Website says **backend is offline** | Start the backend (section 3) and keep its terminal open |
+| `address already in use` / port 8000 or 5173 busy | The app is already running in another window. Close that one, or use the open one |
+| Clicking the drop box does nothing | Refresh the page (`Cmd + R` / `Ctrl + R`) and try again, or drag the file onto the box |
+| "No speech was detected" | Use a video where someone talks clearly |
+| Top-right badge says **Built-in editor** | Ollama isn't running. Mac: `brew services start ollama`. Windows: open the Ollama app. Then `ollama pull qwen2.5:3b` |
+| Google `redirect_uri_mismatch` | The redirect URI must be exactly `http://localhost:8000/api/social/youtube/callback`. Google can take a few minutes to apply changes |
+| Google "Access blocked" | Add your Gmail under **Audience → Test users** |
+| LinkedIn `unauthorized_scope_error` | Add both products (Share on LinkedIn, Sign In with LinkedIn using OpenID Connect) |
+| Button says "Add app keys first" | Keys missing from `backend/.env`, or the backend wasn't restarted |
+| A scheduled LinkedIn post didn't go out | The computer was asleep or the backend was closed at that time. Check the Review queue for the error and schedule it again |
 
-### YouTube
+---
 
-Create a project in [Google Cloud Console](https://console.cloud.google.com/), enable **YouTube Data API v3**, and create an OAuth client for a web application. Add the callback above as an authorized redirect URI. Put its client ID and secret in `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+## Where your data lives
 
-When you schedule a YouTube clip, the app uploads it right away as **private** with YouTube's future publish time. YouTube publishes it at that time, even if this computer is off.
-
-### X
-
-Create an app in the [X Developer Console](https://developer.x.com/), enable OAuth 2.0 for a web app, and allow the scopes used by this app: `tweet.read`, `tweet.write`, `users.read`, `media.write` and `offline.access`. Add the callback above and fill `X_CLIENT_ID` and `X_CLIENT_SECRET`.
-
-**X is not free for posting.** Its current developer pricing lists **$0.015 per created post request**. The app therefore leaves X publishing off by default. Only after checking X billing, deliberately set `X_PAID_POSTING_ENABLED=true` in `backend/.env` and restart FastAPI. Connecting X alone does not turn on paid publishing.
-
-### LinkedIn
-
-Create an app in [LinkedIn Developer Portal](https://www.linkedin.com/developers/) and add the callback above. LinkedIn requires the app to have access to its posting product/permission (`w_member_social`); Community Management access is reviewed by LinkedIn and is not guaranteed. Fill `LINKEDIN_CLIENT_ID` and `LINKEDIN_CLIENT_SECRET` after access is granted. Set `LINKEDIN_API_VERSION` to a currently supported `YYYYMM` version when LinkedIn retires older versions.
-
-### Schedule a clip
-
-1. Connect the account in **Social accounts**. Tokens are encrypted on this computer under `backend/data/`.
-2. Create and review a clip, then click **Approve**.
-3. Choose **Schedule** and a future time.
-4. YouTube is handed the private upload and release time immediately. X and LinkedIn are posted by the FastAPI worker at the scheduled time.
-
-For X and LinkedIn, keep this computer awake and both FastAPI and the React app running at the scheduled time. This local setup is not an always-on cloud scheduler. The approval queue reports a publishing error if a provider rejects a scheduled post.
-
-The reports page currently tracks publication status only; live views, likes and engagement still need separate analytics permissions and API work. Instagram publishing is not part of this three-platform connection setup.
+Everything stays in `backend/data/` on your computer: uploaded videos, rendered clips, the post queue, and your social sign-ins (encrypted). None of it is uploaded to GitHub. Videos leave your computer only when they're published to the platform you chose.

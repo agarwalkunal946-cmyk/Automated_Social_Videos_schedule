@@ -5,12 +5,13 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
@@ -65,12 +66,32 @@ def _write_accounts(accounts: dict[str, dict[str, Any]]) -> None:
     temporary.replace(TOKENS_FILE)
 
 
+OAUTH_PROVIDERS = ("youtube", "x", "linkedin")
+ALL_PLATFORMS = ("youtube", "linkedin", "x", "instagram")
+NAMES = {"youtube": "YouTube", "linkedin": "LinkedIn", "x": "X", "instagram": "Instagram"}
+
+
+def enabled_platforms() -> set[str]:
+    """Platforms whose Connect button and publishing are switched on (Instagram sign-in isn't built yet)."""
+    raw = os.getenv("ENABLED_PLATFORMS", "youtube,linkedin")
+    return {item.strip().lower() for item in raw.split(",") if item.strip()} & set(OAUTH_PROVIDERS)
+
+
 def _base_url() -> str:
     return os.getenv("PUBLIC_BASE_URL", "http://localhost:8000").rstrip("/")
 
 
+def _frontend_url() -> str:
+    # Send people back to the same address they opened, so browser-saved settings carry over.
+    return os.getenv("FRONTEND_URL", "http://127.0.0.1:5173").rstrip("/")
+
+
 def _redirect_uri(provider: str) -> str:
-    return f"{_base_url()}/api/social/{provider}/callback"
+    base = _base_url()
+    if provider == "x":
+        # X rejects "localhost" callbacks; its docs require 127.0.0.1 for local apps.
+        base = os.getenv("X_CALLBACK_BASE_URL", "").strip().rstrip("/") or base.replace("://localhost", "://127.0.0.1")
+    return f"{base}/api/social/{provider}/callback"
 
 
 def _credentials(provider: str) -> tuple[str, str]:
@@ -108,34 +129,57 @@ def _consume_state(state: str, provider: str) -> dict[str, Any]:
 
 def _scopes(provider: str) -> str:
     if provider == "youtube":
-        return "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/userinfo.profile"
+        # youtube.force-ssl is what YouTube requires to delete a video.
+        return ("https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.force-ssl "
+                "https://www.googleapis.com/auth/userinfo.profile")
     if provider == "x":
         return "tweet.read tweet.write users.read media.write offline.access"
     return "openid profile w_member_social"
 
 
+YOUTUBE_DELETE_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"
+
+
+def _can_delete(provider: str, token: dict[str, Any] | None) -> bool:
+    if not token:
+        return False
+    if provider == "youtube":
+        return YOUTUBE_DELETE_SCOPE in str(token.get("scope", "")).split()
+    return provider == "linkedin"
+
+
 def _public_status(accounts: dict[str, dict[str, Any]]) -> dict[str, Any]:
     x_allowed = os.getenv("X_PAID_POSTING_ENABLED", "false").lower() == "true"
+    enabled = enabled_platforms()
     required = {
         "youtube": ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"),
         "x": ("X_CLIENT_ID", "X_CLIENT_SECRET"),
         "linkedin": ("LINKEDIN_CLIENT_ID", "LINKEDIN_CLIENT_SECRET"),
     }
+
+    def note(provider: str) -> str:
+        if provider == "instagram":
+            return "Coming soon. Instagram posting isn't switched on yet."
+        if provider not in enabled:
+            return f"Coming soon. {NAMES[provider]} posting is switched off for now."
+        if provider == "x" and not x_allowed:
+            return "X charges for API post creation. Enable X_PAID_POSTING_ENABLED only after adding billing credits."
+        if provider == "linkedin":
+            return "LinkedIn sign-in lasts about 60 days. Reconnect here when it expires."
+        return ""
+
     return {
         provider: {
+            "enabled": provider in enabled,
             "connected": provider in accounts,
-            "configured": all(os.getenv(name, "").strip() for name in required[provider]),
+            "configured": provider in required and all(os.getenv(name, "").strip() for name in required[provider]),
             "display_name": accounts.get(provider, {}).get("display_name", ""),
-            "can_publish": provider in accounts and (provider != "x" or x_allowed),
-            "note": (
-                "X charges for API post creation. Enable X_PAID_POSTING_ENABLED only after adding billing credits."
-                if provider == "x" and not x_allowed
-                else "LinkedIn must approve your app's posting permission before publishing works."
-                if provider == "linkedin"
-                else ""
-            ),
+            "can_publish": provider in accounts and provider in enabled and (provider != "x" or x_allowed),
+            "callback_url": _redirect_uri(provider),
+            "can_delete": _can_delete(provider, accounts.get(provider)),
+            "note": note(provider),
         }
-        for provider in ("youtube", "x", "linkedin")
+        for provider in ALL_PLATFORMS
     }
 
 
@@ -149,6 +193,8 @@ async def accounts_status() -> dict[str, Any]:
 async def connect(provider: str) -> RedirectResponse:
     if provider not in {"youtube", "x", "linkedin"}:
         raise HTTPException(status_code=404, detail="This platform is not supported.")
+    if provider not in enabled_platforms():
+        raise HTTPException(status_code=403, detail=f"{NAMES[provider]} is switched off for now.")
     client_id, _ = _credentials(provider)
     redirect_uri = _redirect_uri(provider)
     state = _new_state(provider)
@@ -254,7 +300,7 @@ async def callback(
     if provider not in {"youtube", "x", "linkedin"}:
         raise HTTPException(status_code=404, detail="This platform is not supported.")
     if error:
-        return RedirectResponse("http://localhost:5173/?connect=cancelled")
+        return RedirectResponse(f"{_frontend_url()}/?connect=cancelled")
     flow = _consume_state(state or "", provider)
     if not code:
         raise HTTPException(status_code=400, detail="The platform did not return a sign-in code.")
@@ -266,7 +312,7 @@ async def callback(
             token["refresh_token"] = previous["refresh_token"]
         all_accounts[provider] = token
         _write_accounts(all_accounts)
-    return RedirectResponse(f"http://localhost:5173/?connected={provider}")
+    return RedirectResponse(f"{_frontend_url()}/?connected={provider}")
 
 
 @router.delete("/{provider}")
@@ -320,8 +366,10 @@ def _safe_error(response: httpx.Response, provider: str) -> None:
 
 async def _youtube_upload(post: dict[str, Any], clip_path: Path, publish_at: str) -> dict[str, str]:
     token = await _token("youtube")
-    title = str(post.get("title", "Video clip"))[:100]
-    description = str(post.get("copy", {}).get("youtube", ""))[:5000]
+    # YouTube rejects "<" and ">" in titles and descriptions, and empty titles.
+    title = re.sub(r"[<>]", "", str(post.get("title") or "")).strip()[:100] or "Video clip"
+    description = re.sub(r"[<>]", "", str(post.get("copy", {}).get("youtube", "")))[:5000]
+    publish_at = datetime.fromisoformat(publish_at).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     metadata = {
         "snippet": {"title": title, "description": description, "categoryId": "22"},
         "status": {"privacyStatus": "private", "publishAt": publish_at},
@@ -395,6 +443,11 @@ async def _x_publish(post: dict[str, Any], clip_path: Path) -> dict[str, str]:
     return {"status": "published", "external_id": post_id, "url": f"https://x.com/i/status/{post_id}" if post_id else ""}
 
 
+def _linkedin_text(text: str) -> str:
+    """LinkedIn reads ( ) [ ] { } < > @ | * _ ~ \\ as markup; unescaped, they can cut a post short."""
+    return re.sub(r"([\\|{}@\[\]()<>*_~])", r"\\\1", text)
+
+
 async def _linkedin_publish(post: dict[str, Any], clip_path: Path) -> dict[str, str]:
     token = await _token("linkedin")
     person_id = token.get("person_id")
@@ -429,9 +482,19 @@ async def _linkedin_publish(post: dict[str, Any], clip_path: Path) -> dict[str, 
             json={"finalizeUploadRequest": {"video": video_urn, "uploadToken": value.get("uploadToken", ""),
                                             "uploadedPartIds": uploaded_parts}})
         _safe_error(finalized, "LinkedIn video upload")
+        # LinkedIn processes the video before it can appear in a post.
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            check = await client.get(f"https://api.linkedin.com/rest/videos/{quote(video_urn, safe='')}", headers=headers)
+            state = check.json().get("status") if check.is_success else None
+            if state == "AVAILABLE":
+                break
+            if state == "PROCESSING_FAILED":
+                raise RuntimeError("LinkedIn could not process this video. Check the clip and try again.")
+            await asyncio.sleep(4)
         body = {
             "author": owner,
-            "commentary": str(post.get("copy", {}).get("linkedin", ""))[:3000],
+            "commentary": _linkedin_text(str(post.get("copy", {}).get("linkedin", "")))[:3000],
             "visibility": "PUBLIC",
             "distribution": {"feedDistribution": "MAIN_FEED", "targetEntities": [], "thirdPartyDistributionChannels": []},
             "content": {"media": {"title": str(post.get("title", "Video clip"))[:200], "id": video_urn}},
@@ -444,12 +507,45 @@ async def _linkedin_publish(post: dict[str, Any], clip_path: Path) -> dict[str, 
     return {"status": "published", "external_id": post_id, "url": f"https://www.linkedin.com/feed/update/{post_id}/" if post_id else ""}
 
 
+async def delete_remote(platform: str, external_id: str) -> None:
+    """Delete a video or post this app published. A copy that is already gone counts as deleted."""
+    if platform == "youtube":
+        token = await _token("youtube")
+        if not _can_delete("youtube", token):
+            raise HTTPException(
+                status_code=403,
+                detail="Reconnect YouTube once (Accounts → YouTube → Manage → Disconnect, then Connect) to allow deleting videos.",
+            )
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.delete(
+                "https://www.googleapis.com/youtube/v3/videos",
+                params={"id": external_id},
+                headers={"Authorization": f"Bearer {token['access_token']}"},
+            )
+    elif platform == "linkedin":
+        token = await _token("linkedin")
+        version = os.getenv("LINKEDIN_API_VERSION", "202611")
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.delete(
+                f"https://api.linkedin.com/rest/posts/{quote(external_id, safe='')}",
+                headers={"Authorization": f"Bearer {token['access_token']}", "Linkedin-Version": version,
+                         "X-Restli-Protocol-Version": "2.0.0"},
+            )
+    else:
+        raise RuntimeError(f"Deleting from {NAMES.get(platform, platform)} isn't supported.")
+    if response.status_code == 404:
+        return
+    _safe_error(response, NAMES[platform])
+
+
 async def ensure_schedulable(platforms: list[str]) -> None:
     async with _token_lock:
         account_state = _public_status(_read_accounts())
     for platform in platforms:
+        if not account_state.get(platform, {}).get("enabled"):
+            raise HTTPException(status_code=409, detail=f"{NAMES.get(platform, platform)} posting is switched off for now.")
         if platform not in account_state or not account_state[platform]["connected"]:
-            raise HTTPException(status_code=409, detail=f"Connect {platform.title()} before scheduling this post.")
+            raise HTTPException(status_code=409, detail=f"Connect {NAMES.get(platform, platform)} before scheduling this post.")
         if platform == "x" and not account_state[platform]["can_publish"]:
             raise HTTPException(status_code=402, detail=account_state[platform]["note"])
 
