@@ -1,405 +1,570 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  api, patchPost, uploadVideo, newJobId, nextSlots, loadSetting, saveSetting,
+  DEFAULT_SLOTS, PLATFORMS, platformEnabled, platformReady, formatDateTime,
+} from "./lib/api.js";
+import { Icon, BrandMark } from "./components/icons.jsx";
+import { Toasts } from "./components/ui.jsx";
+import ScheduleModal from "./components/ScheduleModal.jsx";
+import ConnectModal from "./components/ConnectModal.jsx";
+import Home from "./pages/Home.jsx";
+import Studio from "./pages/Studio.jsx";
+import Review from "./pages/Review.jsx";
+import CalendarPage from "./pages/Calendar.jsx";
+import Accounts from "./pages/Accounts.jsx";
+import Reports from "./pages/Reports.jsx";
 
-const API = "/api";
-const PLATFORMS = {
-  youtube: { name: "YouTube Shorts", icon: "▶", className: "youtube" },
-  linkedin: { name: "LinkedIn", icon: "in", className: "linkedin" },
-  x: { name: "X", icon: "𝕏", className: "x" },
-};
 const NAV = [
-  ["overview", "Overview", "▦"],
-  ["create", "Create content", "＋"],
-  ["review", "Approval queue", "☷"],
-  ["calendar", "Schedule", "▣"],
-  ["reports", "Reports", "▥"],
-  ["channels", "Social accounts", "▤"],
+  { key: "home", label: "Home", icon: "home" },
+  { key: "studio", label: "Studio", icon: "wand" },
+  { key: "review", label: "Review queue", icon: "inbox" },
+  { key: "calendar", label: "Calendar", icon: "calendar" },
+  { key: "accounts", label: "Accounts", icon: "link" },
+  { key: "reports", label: "Reports", icon: "chart" },
 ];
+const VIEWS = NAV.map((item) => item.key);
+const EMPTY_JOB = { file: null, previewUrl: "", fileId: "", uploadPct: 0, uploading: false, generating: false, jobId: "", progress: null, startedAt: 0 };
+const DEFAULT_STUDIO = { prompt: "", platforms: ["youtube", "linkedin"], clipCount: 3, format: "auto", framing: "auto", captions: "auto", captionPosition: "bottom" };
 
-async function api(path, options = {}) {
-  const response = await fetch(`${API}${path}`, options);
-  const contentType = response.headers.get("content-type") || "";
-  const body = contentType.includes("application/json") ? await response.json() : null;
-  if (!response.ok) throw new Error(body?.detail || `Request failed (${response.status}).`);
-  return body;
+function viewFromHash() {
+  const key = window.location.hash.replace(/^#\/?/, "");
+  return VIEWS.includes(key) ? key : "home";
 }
 
-function Glyph({ name, className = "" }) {
-  const paths = {
-    video: <><rect x="3" y="5" width="13" height="14" rx="2"/><path d="m16 10 5-3v10l-5-3M8 9l5 3-5 3z"/></>,
-    upload: <><path d="M12 16V4m0 0L7 9m5-5 5 5M5 14v5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5"/></>,
-    bell: <><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></>,
-    check: <><path d="m5 12 4 4L19 6"/></>,
-    clock: <><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></>,
-    trend: <><path d="m3 17 6-6 4 3 8-9M15 5h6v6"/></>,
-    close: <><path d="m6 6 12 12M18 6 6 18"/></>,
-  };
-  return <svg className={className} viewBox="0 0 24 24" aria-hidden="true">{paths[name] || <path d="M12 5v14M5 12h14"/>}</svg>;
+/** Turns the Studio's quick options into plain instructions appended to the prompt. */
+function buildPrompt(studio) {
+  const lines = [studio.prompt.trim()];
+  lines.push(`Make ${studio.clipCount} clip${studio.clipCount > 1 ? "s" : ""} if the video has enough distinct strong moments.`);
+  if (studio.format === "9:16") lines.push("Use a 9:16 vertical canvas.");
+  if (studio.format === "1:1") lines.push("Use a 1:1 square canvas.");
+  if (studio.format === "16:9") lines.push("Use a 16:9 horizontal canvas.");
+  if (studio.framing === "blurred") lines.push("Keep the full frame visible on a blurred background.");
+  if (studio.framing === "crop") lines.push("Crop the video to fill the whole canvas.");
+  if (studio.framing === "fit") lines.push("Fit the full frame with plain black bars.");
+  if (studio.captions === "off") lines.push("Do not add subtitles.");
+  if (studio.captions === "white" || studio.captions === "yellow") {
+    lines.push(`Add ${studio.captions} subtitles positioned at the ${studio.captionPosition}.`);
+  }
+  return lines.filter(Boolean).join("\n").slice(0, 2000);
 }
 
-function App() {
-  const [view, setView] = useState("overview");
+export default function App() {
+  const [view, setView] = useState(viewFromHash);
   const [posts, setPosts] = useState([]);
   const [config, setConfig] = useState(null);
-  const [backendOnline, setBackendOnline] = useState(false);
-  const [loadMessage, setLoadMessage] = useState("");
-  const [file, setFile] = useState(null);
-  const [fileId, setFileId] = useState("");
-  const [uploading, setUploading] = useState(false);
-  const [generating, setGenerating] = useState(false);
-  const [prompt, setPrompt] = useState("");
-  const [selectedPlatforms, setSelectedPlatforms] = useState(["youtube", "linkedin", "x"]);
   const [accounts, setAccounts] = useState({});
-  const [filter, setFilter] = useState("all");
-  const [toast, setToast] = useState("");
-  const [schedulePost, setSchedulePost] = useState(null);
-  const [scheduleDate, setScheduleDate] = useState("");
-  const [scheduleTime, setScheduleTime] = useState("10:00");
-  const [connectPlatform, setConnectPlatform] = useState("");
-  const [mobileMenu, setMobileMenu] = useState(false);
-  const fileRef = useRef(null);
-  const toastTimer = useRef(null);
+  const [online, setOnline] = useState(null);
+  const [loadError, setLoadError] = useState("");
+  const [toasts, setToasts] = useState([]);
+  const [theme, setTheme] = useState(() => loadSetting("ui", { theme: "dark" }).theme);
+  const [slotSettings, setSlotSettingsState] = useState(() => loadSetting("slots", DEFAULT_SLOTS));
+  const [job, setJob] = useState(EMPTY_JOB);
+  const [studio, setStudio] = useState(DEFAULT_STUDIO);
+  const [scheduleTarget, setScheduleTarget] = useState(null);
+  const [connectTarget, setConnectTarget] = useState("");
+  const [busy, setBusy] = useState("");
+  const [reviewFilter, setReviewFilter] = useState("all");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const uploadToken = useRef(0);
 
-  const pendingCount = useMemo(() => posts.filter((post) => post.status === "review").length, [posts]);
-  const clipCount = posts.length;
-  const videoCount = new Set(posts.map((post) => post.source_id)).size;
-  const publishedCount = posts.filter((post) => post.status === "published").length;
+  /* ---------- basics ---------- */
 
-  useEffect(() => {
-    let alive = true;
-    Promise.all([api("/health"), api("/config"), api("/posts"), api("/social/accounts")])
-      .then(([health, settings, savedPosts, socialAccounts]) => {
-        if (!alive) return;
-        setBackendOnline(health.status === "ok");
-        setConfig(settings);
-        setPosts(savedPosts);
-        setAccounts(socialAccounts);
-      })
-      .catch((error) => {
-        if (!alive) return;
-        setBackendOnline(false);
-        setLoadMessage(error.message || "FastAPI is not running yet.");
-      });
-    return () => { alive = false; };
+  const notify = useCallback((message, type = "info") => {
+    const id = Math.random().toString(36).slice(2);
+    setToasts((current) => [...current.slice(-3), { id, message, type }]);
+    setTimeout(() => setToasts((current) => current.filter((toast) => toast.id !== id)), type === "error" ? 7000 : 4200);
   }, []);
 
-  useEffect(() => () => clearTimeout(toastTimer.current), []);
+  const navigate = useCallback((next, options = {}) => {
+    if (options.filter) setReviewFilter(options.filter);
+    window.location.hash = `/${next}`;
+    setView(next);
+    setMenuOpen(false);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }, []);
+
+  useEffect(() => {
+    const onHash = () => setView(viewFromHash());
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    saveSetting("ui", { theme });
+  }, [theme]);
+
+  const setSlotSettings = useCallback((next) => {
+    setSlotSettingsState(next);
+    saveSetting("slots", next);
+  }, []);
+
+  /* ---------- data ---------- */
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [health, settings, savedPosts, socialAccounts] = await Promise.all([
+        api("/health"), api("/config"), api("/posts"), api("/social/accounts"),
+      ]);
+      setOnline(health.status === "ok");
+      setConfig(settings);
+      setPosts(savedPosts);
+      setAccounts(socialAccounts);
+      setLoadError("");
+    } catch (error) {
+      setOnline(false);
+      setLoadError(error.message || "FastAPI is not running yet.");
+    }
+  }, []);
+
+  useEffect(() => { loadAll(); }, [loadAll]);
+
+  // Reconnect automatically while offline; refresh while posts wait for the publish worker.
+  const hasScheduled = posts.some((post) => post.status === "scheduled");
+  useEffect(() => {
+    if (online === false) {
+      const timer = setInterval(loadAll, 6000);
+      return () => clearInterval(timer);
+    }
+    if (online && hasScheduled) {
+      const timer = setInterval(() => api("/posts").then(setPosts).catch(() => {}), 20000);
+      return () => clearInterval(timer);
+    }
+    return undefined;
+  }, [online, hasScheduled, loadAll]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const connected = params.get("connected");
     if (connected) {
       api("/social/accounts").then(setAccounts).catch(() => {});
-      notify(`${PLATFORMS[connected]?.name || "Account"} connected.`);
-      window.history.replaceState({}, "", window.location.pathname);
+      notify(`${PLATFORMS[connected]?.name || "Account"} connected. Clips can now publish there.`, "success");
+      window.history.replaceState({}, "", `${window.location.pathname}#/accounts`);
+      setView("accounts");
+    } else if (params.get("connect") === "cancelled") {
+      notify("Account connection was cancelled.", "info");
+      window.history.replaceState({}, "", `${window.location.pathname}#/accounts`);
+      setView("accounts");
     }
-    if (params.get("connect") === "cancelled") {
-      notify("Account connection was cancelled.");
-      window.history.replaceState({}, "", window.location.pathname);
-    }
+  }, [notify]);
+
+  const upsert = useCallback((post) => {
+    setPosts((current) => current.map((item) => (item.id === post.id ? post : item)));
   }, []);
 
-  function notify(message) {
-    setToast(message);
-    clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(""), 3100);
-  }
+  /* ---------- studio: upload + edit ---------- */
 
-  function navigate(next) {
-    setView(next);
-    setMobileMenu(false);
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }
-
-  async function refreshPosts() {
-    const savedPosts = await api("/posts");
-    setPosts(savedPosts);
-  }
-
-  async function chooseFile(nextFile) {
-    if (!nextFile) return;
-    const supportedExtension = /\.(mp4|mov|webm|m4v)$/i.test(nextFile.name);
-    if (!nextFile.type.startsWith("video/") && !supportedExtension) {
-      notify("Please choose a video file (MP4, MOV, WEBM or M4V).");
+  async function chooseFile(file) {
+    if (!file) return;
+    if (!/\.(mp4|mov|webm|m4v)$/i.test(file.name)) {
+      notify("Please choose an MP4, MOV, WEBM or M4V video.", "error");
       return;
     }
-    setFile(nextFile);
-    setFileId("");
-    setUploading(true);
+    if (job.previewUrl) URL.revokeObjectURL(job.previewUrl);
+    // Replacing a video that was never edited removes the old copy from this computer.
+    if (job.fileId && !job.generating) api(`/uploads/${job.fileId}`, { method: "DELETE" }).catch(() => {});
+    const token = ++uploadToken.current;
+    const previewUrl = URL.createObjectURL(file);
+    setJob({ ...EMPTY_JOB, file, previewUrl, uploading: true });
     try {
-      const data = new FormData();
-      data.append("video", nextFile);
-      const uploaded = await api("/upload", { method: "POST", body: data });
-      setFileId(uploaded.file_id);
-      notify("Video uploaded to your local FastAPI server.");
+      const uploaded = await uploadVideo(file, (pct) => {
+        if (uploadToken.current === token) setJob((current) => ({ ...current, uploadPct: pct }));
+      });
+      if (uploadToken.current !== token) return;
+      setJob((current) => ({ ...current, fileId: uploaded.file_id, uploading: false, uploadPct: 1 }));
+      notify("Video uploaded. Now tell the AI how to edit it.", "success");
     } catch (error) {
-      setFile(null);
-      notify(error.message || "Upload failed. Is the FastAPI server running?");
-    } finally {
-      setUploading(false);
-      if (fileRef.current) fileRef.current.value = "";
+      if (uploadToken.current !== token) return;
+      URL.revokeObjectURL(previewUrl);
+      setJob(EMPTY_JOB);
+      notify(error.message, "error");
     }
+  }
+
+  function clearFile({ keepServer = false } = {}) {
+    // Removing a video before editing also deletes the uploaded copy from this computer.
+    if (!keepServer && job.fileId && !job.generating) api(`/uploads/${job.fileId}`, { method: "DELETE" }).catch(() => {});
+    uploadToken.current += 1;
+    if (job.previewUrl) URL.revokeObjectURL(job.previewUrl);
+    setJob(EMPTY_JOB);
   }
 
   async function generate() {
-    if (!fileId) {
-      notify("Upload a video first.");
+    if (!job.fileId || job.generating) return;
+    const platforms = studio.platforms.filter((key) => platformEnabled(accounts, key));
+    if (!platforms.length) {
+      notify("Choose at least one platform.", "error");
       return;
     }
-    if (!selectedPlatforms.length) {
-      notify("Choose at least one platform.");
-      return;
-    }
-    setGenerating(true);
+    const jobId = newJobId();
+    setJob((current) => ({ ...current, generating: true, jobId, progress: { stage: "starting" }, startedAt: Date.now() }));
+    const poll = setInterval(async () => {
+      try {
+        const progress = await api(`/progress/${jobId}`);
+        setJob((current) => (current.jobId === jobId && current.generating ? { ...current, progress } : current));
+      } catch { /* keep the last known step */ }
+    }, 1200);
     try {
       const data = await api("/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ file_id: fileId, prompt, platforms: selectedPlatforms, clip_count: 6 }),
+        body: JSON.stringify({
+          file_id: job.fileId,
+          prompt: buildPrompt(studio),
+          platforms,
+          clip_count: studio.clipCount,
+          job_id: jobId,
+        }),
       });
-      await refreshPosts();
-      setFile(null);
-      setFileId("");
-      setPrompt("");
-      const warningText = data.warnings?.length ? ` Not applied: ${data.warnings.join(", ")}` : "";
-      notify(data.mode === "claude-video-edit" ? `${data.posts.length} clips ready for review.${warningText}` : "Clip generation finished.");
-      navigate("review");
+      clearInterval(poll);
+      const created = data.posts || [];
+      setPosts((current) => [...created, ...current]);
+      if (job.previewUrl) URL.revokeObjectURL(job.previewUrl);
+      setJob(EMPTY_JOB);
+      notify(`${created.length} clip${created.length === 1 ? "" : "s"} edited and ready.`, "success");
+      if (data.warnings?.length) notify(`Not applied: ${data.warnings.join(" · ")}`, "info");
+      if (slotSettings.autoSchedule && created.length) {
+        const scheduled = await autoSchedule(created, posts);
+        navigate(scheduled ? "calendar" : "review", { filter: "all" });
+      } else {
+        navigate("review", { filter: "review" });
+      }
     } catch (error) {
-      notify(error.message || "Could not create drafts.");
-    } finally {
-      setGenerating(false);
+      clearInterval(poll);
+      setJob((current) => ({ ...current, generating: false, progress: { stage: "error", detail: error.message } }));
+      notify(error.message, "error");
     }
   }
 
-  async function updatePost(id, patch) {
+  /* ---------- review + scheduling ---------- */
+
+  async function approve(post) {
     try {
-      const updated = await api(`/posts/${id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(patch),
-      });
-      setPosts((current) => current.map((post) => post.id === id ? updated : post));
-      return updated;
+      upsert(await patchPost(post.id, { status: "approved" }));
+      notify("Approved. Schedule it or drop it into the next free slot.", "success");
     } catch (error) {
-      notify(error.message || "Could not update this draft.");
-      return null;
+      notify(error.message, "error");
     }
-  }
-
-  async function approve(id) {
-    const updated = await updatePost(id, { status: "approved" });
-    if (updated) notify("Approved. Set a publish time when you're ready.");
   }
 
   async function approveAll() {
     const waiting = posts.filter((post) => post.status === "review");
-    for (const post of waiting) await updatePost(post.id, { status: "approved" });
-    notify(waiting.length ? `${waiting.length} drafts approved.` : "No drafts are waiting for approval.");
+    let done = 0;
+    for (const [index, post] of waiting.entries()) {
+      setBusy(`Approving ${index + 1} of ${waiting.length}…`);
+      try { upsert(await patchPost(post.id, { status: "approved" })); done += 1; } catch (error) { notify(error.message, "error"); }
+    }
+    setBusy("");
+    if (done) notify(`${done} clip${done === 1 ? "" : "s"} approved.`, "success");
   }
 
-  async function discard(id) {
+  async function discard(post, { everywhere = false } = {}) {
     try {
-      await api(`/posts/${id}`, { method: "DELETE" });
-      setPosts((current) => current.filter((post) => post.id !== id));
-      notify("Draft discarded.");
+      const result = await api(`/posts/${post.id}${everywhere ? "?everywhere=true" : ""}`, { method: "DELETE" });
+      setPosts((current) => current.filter((item) => item.id !== post.id));
+      const where = (result?.removed_from || []).map((key) => PLATFORMS[key]?.name).join(" and ");
+      notify(where ? `Deleted from ${where} and the app.` : "Clip deleted.", "success");
+      if (result?.manual?.length) {
+        notify(`Delete it from ${result.manual.map((key) => PLATFORMS[key]?.name).join(" and ")} yourself: that app doesn't allow deleting posts.`, "info");
+      }
+      return true;
     } catch (error) {
-      notify(error.message || "Could not discard draft.");
+      notify(error.message, "error");
+      return false;
     }
   }
 
-  function openSchedule(post) {
-    if (post.status !== "approved") {
-      notify("Approve this draft before scheduling it.");
+  async function deleteUpload(fileId) {
+    try {
+      await api(`/uploads/${fileId}`, { method: "DELETE" });
+      if (job.fileId === fileId) clearFile({ keepServer: true });
+      notify("Video deleted from this computer. Clips made from it are kept.", "success");
+      return true;
+    } catch (error) {
+      notify(error.message, "error");
+      return false;
+    }
+  }
+
+  async function saveCopy(post, platform, text) {
+    try {
+      upsert(await patchPost(post.id, { copy: { ...post.copy, [platform]: text } }));
+      notify(`${PLATFORMS[platform]?.name} caption saved.`, "success");
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+
+  async function unschedule(post) {
+    try {
+      upsert(await patchPost(post.id, { status: "approved", scheduled_at: null }));
+      notify("Moved back to approved.", "info");
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+
+  /** Switched-on platforms of a clip that still need a connected account (X and Instagram are skipped). */
+  function missingAccounts(platforms) {
+    return [...new Set(platforms)].filter((key) => platformEnabled(accounts, key) && !platformReady(accounts, key));
+  }
+
+  function hasLivePlatform(post) {
+    return (post.platforms || []).some((key) => platformEnabled(accounts, key));
+  }
+
+  /** Schedules one post at a time (YouTube uploads during the request), approving first if needed. */
+  async function scheduleAt(post, date, { quiet = false } = {}) {
+    let current = post;
+    if (current.status === "review" || current.status === "failed") {
+      current = await patchPost(current.id, { status: "approved" });
+      upsert(current);
+    }
+    const saved = await patchPost(current.id, { status: "scheduled", scheduled_at: date.toISOString() });
+    upsert(saved);
+    if (!quiet) notify(`Scheduled for ${formatDateTime(saved.scheduled_at)}.`, "success");
+    return saved;
+  }
+
+  async function autoSchedule(targets, knownPosts = posts) {
+    if (!targets.length) {
+      notify("Nothing to schedule yet.", "info");
+      return 0;
+    }
+    if (targets.some((post) => !hasLivePlatform(post))) {
+      notify("Some clips only target X or Instagram, which are coming soon. Edit them again for YouTube or LinkedIn.", "error");
+      return 0;
+    }
+    const missing = missingAccounts(targets.flatMap((post) => post.platforms || []));
+    if (missing.length) {
+      notify(`Connect ${missing.map((key) => PLATFORMS[key]?.name).join(", ")} first. Clips are waiting in the review queue.`, "error");
+      return 0;
+    }
+    const slots = nextSlots(targets.length, knownPosts, slotSettings);
+    if (slots.length < targets.length) {
+      notify("Add publishing times in Calendar → Publishing slots first.", "error");
+      return 0;
+    }
+    let done = 0;
+    let firstError = "";
+    for (const [index, post] of targets.entries()) {
+      setBusy(`Scheduling ${index + 1} of ${targets.length}…`);
+      try {
+        await scheduleAt(post, slots[index], { quiet: true });
+        done += 1;
+      } catch (error) {
+        firstError ||= error.message;
+      }
+    }
+    setBusy("");
+    if (done) notify(`${done} clip${done === 1 ? "" : "s"} auto-scheduled, starting ${formatDateTime(slots[0])}.`, "success");
+    if (firstError) notify(firstError, "error");
+    return done;
+  }
+
+  async function quickSlot(post) {
+    if (!hasLivePlatform(post)) {
+      notify("This clip only targets X or Instagram, which are coming soon.", "error");
       return;
     }
-    const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
-    setScheduleDate(`${tomorrow.getFullYear()}-${String(tomorrow.getMonth() + 1).padStart(2, "0")}-${String(tomorrow.getDate()).padStart(2, "0")}`);
-    setScheduleTime("10:00");
-    setSchedulePost(post);
-  }
-
-  async function saveSchedule() {
-    if (!schedulePost || !scheduleDate || !scheduleTime) return;
-    const scheduledAt = new Date(`${scheduleDate}T${scheduleTime}`).toISOString();
-    if (new Date(scheduledAt) <= new Date()) {
-      notify("Choose a future date and time.");
+    const missing = missingAccounts(post.platforms || []);
+    if (missing.length) {
+      notify(`Connect ${missing.map((key) => PLATFORMS[key]?.name).join(", ")} before scheduling.`, "error");
       return;
     }
-    const saved = await updatePost(schedulePost.id, { status: "scheduled", scheduled_at: scheduledAt });
-    if (saved) {
-      setSchedulePost(null);
-      notify("Scheduled. YouTube will publish at that time; X and LinkedIn use the running backend.");
+    const [slot] = nextSlots(1, posts, slotSettings);
+    if (!slot) {
+      notify("Add publishing times in Calendar → Publishing slots first.", "error");
+      return;
     }
+    setBusy("Scheduling…");
+    try { await scheduleAt(post, slot); } catch (error) { notify(error.message, "error"); }
+    setBusy("");
   }
 
-  async function disconnectAccount(provider) {
+  async function disconnect(provider) {
     try {
       await api(`/social/${provider}`, { method: "DELETE" });
       setAccounts(await api("/social/accounts"));
-      setConnectPlatform("");
-      notify(`${PLATFORMS[provider]?.name} disconnected.`);
+      setConnectTarget("");
+      notify(`${PLATFORMS[provider]?.name} disconnected.`, "info");
     } catch (error) {
-      notify(error.message || "Could not disconnect this account.");
+      notify(error.message, "error");
     }
   }
 
-  function togglePlatform(platform) {
-    setSelectedPlatforms((current) => current.includes(platform) ? current.filter((item) => item !== platform) : [...current, platform]);
-  }
+  /* ---------- derived ---------- */
 
-  async function updateCopy(post, platform, text) {
-    const nextCopy = { ...post.copy, [platform]: text };
-    await updatePost(post.id, { copy: nextCopy });
-  }
+  const counts = useMemo(() => {
+    const by = (status) => posts.filter((post) => post.status === status).length;
+    return {
+      all: posts.length,
+      review: by("review"),
+      approved: by("approved"),
+      scheduled: by("scheduled"),
+      published: by("published"),
+      failed: by("failed"),
+      videos: new Set(posts.map((post) => post.source_id)).size,
+    };
+  }, [posts]);
 
-  const pageNames = { overview: "Overview", create: "Create content", review: "Approval queue", calendar: "Schedule", reports: "Reports", channels: "Social accounts" };
+  const app = {
+    posts, config, accounts, online, counts, slotSettings, setSlotSettings, job, studio, setStudio,
+    reviewFilter, setReviewFilter, busy, navigate, notify,
+    actions: {
+      chooseFile, clearFile, deleteUpload, generate, approve, approveAll, discard, saveCopy, unschedule, quickSlot,
+      autoSchedule, openSchedule: setScheduleTarget, openConnect: setConnectTarget,
+    },
+  };
+
+  const current = NAV.find((item) => item.key === view) || NAV[0];
+  const systemChecks = [
+    { label: "Backend", ok: online === true, pending: online === null },
+    { label: config?.ai?.provider === "ollama" ? "Local AI" : "AI editor", ok: Boolean(config?.ai_ready), pending: !config },
+    { label: "Whisper", ok: Boolean(config?.local_transcription_available), pending: !config },
+    { label: "FFmpeg", ok: Boolean(config?.video_rendering_available), pending: !config },
+  ];
+  const connectedCount = Object.values(accounts).filter((account) => account?.connected).length;
 
   return (
-    <div className="app-shell">
-      <aside className={`sidebar ${mobileMenu ? "mobile-open" : ""}`}>
-        <a className="brand" href="#overview" onClick={(event) => { event.preventDefault(); navigate("overview"); }}><span className="brand-mark">▶</span><span className="brand-name">clipflow<span>.</span></span></a>
-        <div className="workspace-switcher"><div className="workspace-avatar">M</div><div className="workspace-copy"><strong>My workspace</strong><small>Local workspace</small></div><span className="chevron">⌄</span></div>
-        <div className="side-label">WORKSPACE</div>
-        <nav className="nav-group" aria-label="Main navigation">
-          {NAV.slice(0, 5).map(([key, label, icon]) => <button key={key} className={`nav-link ${view === key ? "active" : ""}`} onClick={() => navigate(key)}><span className="nav-icon">{icon}</span>{label}{key === "review" && pendingCount > 0 && <span className="nav-count">{pendingCount}</span>}{key === "create" && <span className="nav-badge">New</span>}</button>)}
+    <div className="shell">
+      <aside className={`sidebar ${menuOpen ? "open" : ""}`}>
+        <a className="brand" href="#/home" onClick={(event) => { event.preventDefault(); navigate("home"); }}>
+          <BrandMark />
+          <span className="brand-word">clipflow</span>
+        </a>
+
+        <button className="sidebar-cta" onClick={() => navigate("studio")}>
+          <Icon name="plus" size={16} />
+          New video
+          <kbd>N</kbd>
+        </button>
+
+        <nav className="nav" aria-label="Main">
+          {NAV.map((item) => (
+            <button key={item.key} className={`nav-item ${view === item.key ? "active" : ""}`} onClick={() => navigate(item.key)}>
+              <Icon name={item.icon} size={18} />
+              <span>{item.label}</span>
+              {item.key === "review" && counts.review > 0 && <span className="nav-count">{counts.review}</span>}
+              {item.key === "calendar" && counts.scheduled > 0 && <span className="nav-count subtle">{counts.scheduled}</span>}
+              {item.key === "accounts" && <span className={`nav-dot ${connectedCount ? "on" : ""}`} />}
+            </button>
+          ))}
         </nav>
-        <div className="side-label side-label-spaced">PUBLISHING</div>
-        <nav className="nav-group" aria-label="Publishing navigation">
-          <button className={`nav-link ${view === "channels" ? "active" : ""}`} onClick={() => navigate("channels")}><span className="nav-icon">▤</span>Social accounts<span className="connection-dot"></span></button>
-        </nav>
-        <div className="sidebar-bottom"><div className="help-card"><div className="help-icon">✦</div><strong>Your next great clip<br/>is one prompt away.</strong><button className="help-link" onClick={() => navigate("create")}>Create a video <span>→</span></button></div><div className="profile-button"><span className="profile-avatar">MT</span><span className="profile-copy"><strong>Manish Talwar</strong><small>Personal workspace</small></span><span className="more-icon">•••</span></div></div>
+
+        <div className="sidebar-foot">
+          {job.generating ? (
+            <button className="live-card" onClick={() => navigate("studio")}>
+              <span className="live-pulse" />
+              <div>
+                <strong>Editing your video</strong>
+                <small>{job.progress?.detail || "Starting…"}</small>
+              </div>
+            </button>
+          ) : (
+            <div className="system-card">
+              <div className="system-title">System</div>
+              {systemChecks.map((check) => (
+                <div className="system-row" key={check.label}>
+                  <span className={`sys-dot ${check.pending ? "pending" : check.ok ? "ok" : "bad"}`} />
+                  {check.label}
+                  <span className="sys-state">{check.pending ? "…" : check.ok ? "Ready" : "Setup"}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="profile">
+            <span className="avatar">MT</span>
+            <div><strong>Manish Talwar</strong><small>Local workspace</small></div>
+            <button className="icon-btn" onClick={() => setTheme(theme === "dark" ? "light" : "dark")} aria-label="Toggle theme" title="Toggle theme">
+              <Icon name={theme === "dark" ? "sun" : "moon"} size={17} />
+            </button>
+          </div>
+        </div>
       </aside>
+      {menuOpen && <div className="scrim" onClick={() => setMenuOpen(false)} />}
 
-      <main className="main-content">
-        <header className="topbar"><button className="mobile-menu-button" onClick={() => setMobileMenu((value) => !value)} aria-label="Open menu">☰</button><div className="breadcrumbs"><span>Workspace</span><span className="crumb-slash">/</span><strong>{pageNames[view]}</strong></div><div className="top-actions"><span className={`demo-pill ${config?.mode === "claude-video-edit" ? "claude-pill" : ""}`}><span></span>{config?.mode === "claude-video-edit" ? "CLAUDE EDIT ON" : "LOCAL DEMO"}</span><button className="icon-button" onClick={() => notify("You're all caught up.")} aria-label="Notifications"><Glyph name="bell"/><i/></button><button className="top-avatar" aria-label="Account">M</button></div></header>
+      <main className="main">
+        <div className="topbar">
+          <button className="icon-btn menu-btn" onClick={() => setMenuOpen(true)} aria-label="Open menu"><Icon name="menu" /></button>
+          <div className="crumbs"><span>Workspace</span><Icon name="chevronRight" size={14} /><strong>{current.label}</strong></div>
+          <div className="topbar-right">
+            {busy && <span className="busy-pill"><span className="spinner" />{busy}</span>}
+            <span className={`mode-pill ${config?.ai?.provider === "ollama" ? "on" : ""}`} title="Free AI, runs on this computer">
+              <span />{config?.ai?.label || "Connecting…"}
+            </span>
+          </div>
+        </div>
+        {busy && <div className="top-progress" />}
 
-        {!backendOnline && <div className="backend-banner"><span>!</span><div><strong>FastAPI backend is offline.</strong> Start the backend using the setup steps in README. {loadMessage && <small>{loadMessage}</small>}</div></div>}
+        {online === false && (
+          <div className="banner banner-error">
+            <Icon name="server" size={18} />
+            <div>
+              <strong>The FastAPI backend is offline.</strong> Start it with <code>uvicorn app.main:app --port 8000</code> in the backend folder. Reconnecting automatically…
+              {loadError && <small>{loadError}</small>}
+            </div>
+            <button className="btn btn-ghost btn-sm" onClick={loadAll}>Retry</button>
+          </div>
+        )}
 
-        <div className="page-view active-view">
-        {view === "overview" && <>
-          <div className="page-heading"><div><div className="eyebrow">{new Intl.DateTimeFormat("en-US", { weekday: "long", month: "long", day: "numeric" }).format(new Date()).toUpperCase()}</div><h1>Good morning, Manish <span className="wave">✋</span></h1><p className="heading-subtitle">Turn one video into a week of great content.</p></div><button className="button button-primary" onClick={() => navigate("create")}><span className="button-plus">＋</span> Create new content</button></div>
-          <Stats videos={videoCount} clips={clipCount} pending={pendingCount} published={publishedCount}/>
-          <div className="dashboard-grid"><CreatePanel {...{ file, fileId, uploading, generating, prompt, setPrompt, selectedPlatforms, togglePlatform, chooseFile, generate, fileRef, notify, config }} /><section className="panel activity-panel"><div className="panel-heading"><div><span className="section-kicker">YOUR CONTENT</span><h2>Recent activity</h2></div><button className="text-button" onClick={() => navigate("review")}>View all <span>→</span></button></div><Activity posts={posts} onCreate={() => navigate("create")}/></section></div>
-          <ApprovalQueue posts={posts} onApprove={approve} onOpen={() => navigate("review")} onSchedule={openSchedule}/>
-          <footer className="page-footer"><span>Made for creators who have more to say.</span><span><i className={`footer-dot ${backendOnline ? "" : "offline"}`}></i>{backendOnline ? "FastAPI connected" : "Waiting for backend"}</span></footer>
-        </>}
-
-        {view === "create" && <><div className="page-heading"><div><div className="eyebrow">CONTENT STUDIO</div><h1>Create content</h1><p className="heading-subtitle">Upload a video and tell AI what you want to make.</p></div></div><div className="studio-layout"><CreatePanel {...{ file, fileId, uploading, generating, prompt, setPrompt, selectedPlatforms, togglePlatform, chooseFile, generate, fileRef, notify, config }} expanded/><aside className="studio-aside panel"><span className="section-kicker">HOW IT WORKS</span><h2>One video.<br/>Many moments.</h2><HowStep number="01" title="Upload a video" text="Choose a recording from your computer."/><HowStep number="02" title="Give it direction" text="Tell AI your audience, tone and what to find."/><HowStep number="03" title="Review and publish" text="Approve drafts before scheduling them."/><div className="aside-note"><span>✦</span> Every post waits for your approval. Connect your accounts to schedule a real upload.</div></aside></div></>}
-
-        {view === "review" && <><div className="page-heading"><div><div className="eyebrow">YOUR WORKFLOW</div><h1>Approval queue</h1><p className="heading-subtitle">Review every post before it gets scheduled.</p></div><button className="button button-soft" disabled={!pendingCount} onClick={approveAll}>Approve all</button></div><div className="filter-row">{[["all","All content"],["review","Needs review"],["approved","Approved"],["scheduled","Scheduled"]].map(([key,label])=><button key={key} className={`filter-pill ${filter===key?"active":""}`} onClick={()=>setFilter(key)}>{label} <span>{key==="all"?posts.length:posts.filter(post=>post.status===key).length}</span></button>)}</div><div className="review-cards">{posts.filter(post=>filter==="all"||post.status===filter).length===0?<Empty title={posts.length?"Nothing in this filter":"Your approval queue is clear"} text={posts.length?"Choose another filter or create new content.":"Upload a video and drafts will appear here for review."} action={() => navigate("create")} actionText="Create content"/>:posts.filter(post=>filter==="all"||post.status===filter).map(post=><ReviewCard key={post.id} post={post} onApprove={approve} onDiscard={discard} onSchedule={openSchedule} onUpdateCopy={updateCopy}/>)}</div></>}
-
-        {view === "calendar" && <><div className="page-heading"><div><div className="eyebrow">PUBLISHING PLAN</div><h1>Schedule</h1><p className="heading-subtitle">Posts approved and waiting for their publish time.</p></div><button className="button button-soft" onClick={()=>navigate("review")}>Review queue →</button></div><ScheduleList posts={posts} onUnschedule={(post)=>updatePost(post.id,{status:"approved",scheduled_at:null})}/></>}
-
-        {view === "reports" && <Reports posts={posts} notify={notify}/>}
-
-        {view === "channels" && <Channels accounts={accounts} onConnect={setConnectPlatform}/>}
+        <div className="page" key={view}>
+          {view === "home" && <Home app={app} />}
+          {view === "studio" && <Studio app={app} />}
+          {view === "review" && <Review app={app} />}
+          {view === "calendar" && <CalendarPage app={app} />}
+          {view === "accounts" && <Accounts app={app} />}
+          {view === "reports" && <Reports app={app} />}
         </div>
       </main>
 
-      {toast && <div className="toast" role="status">{toast}</div>}
-      {schedulePost && <div className="modal-backdrop" role="presentation" onMouseDown={(event)=>event.target===event.currentTarget&&setSchedulePost(null)}><div className="modal" role="dialog" aria-modal="true"><button className="modal-close" onClick={()=>setSchedulePost(null)} aria-label="Close"><Glyph name="close"/></button><span className="section-kicker">ALMOST THERE</span><h2>Schedule your post</h2><p>Choose when this approved post should go out.</p><label className="modal-label" htmlFor="scheduleDate">DATE</label><input id="scheduleDate" type="date" value={scheduleDate} onChange={event=>setScheduleDate(event.target.value)}/><label className="modal-label" htmlFor="scheduleTime">TIME</label><input id="scheduleTime" type="time" value={scheduleTime} onChange={event=>setScheduleTime(event.target.value)}/><div className="modal-actions"><button className="button button-soft" onClick={()=>setSchedulePost(null)}>Cancel</button><button className="button button-primary" onClick={saveSchedule}>Save schedule →</button></div></div></div>}
-      {connectPlatform && <ConnectModal platform={connectPlatform} account={accounts[connectPlatform]} onClose={()=>setConnectPlatform("")} onDisconnect={()=>disconnectAccount(connectPlatform)}/>}
+      <Toasts toasts={toasts} onDismiss={(id) => setToasts((list) => list.filter((toast) => toast.id !== id))} />
+
+      {scheduleTarget && (
+        <ScheduleModal
+          post={scheduleTarget}
+          posts={posts}
+          accounts={accounts}
+          slotSettings={slotSettings}
+          onClose={() => setScheduleTarget(null)}
+          onConnect={(key) => { setScheduleTarget(null); navigate("accounts"); setConnectTarget(key); }}
+          onSchedule={async (date) => {
+            try {
+              setBusy("Scheduling…");
+              await scheduleAt(scheduleTarget, date);
+              setScheduleTarget(null);
+            } catch (error) {
+              notify(error.message, "error");
+            } finally {
+              setBusy("");
+            }
+          }}
+        />
+      )}
+      {connectTarget && (
+        <ConnectModal
+          platform={connectTarget}
+          account={accounts[connectTarget]}
+          onClose={() => setConnectTarget("")}
+          onDisconnect={() => disconnect(connectTarget)}
+          notify={notify}
+        />
+      )}
+      <ShortcutN onNew={() => navigate("studio")} />
     </div>
   );
 }
 
-function Stats({ videos, clips, pending, published }) {
-  return <div className="stats-grid"><Stat label="VIDEOS PROCESSED" value={videos} icon="video" tone="purple" foot="Saved by the API"/><Stat label="CLIP DRAFTS" value={clips} icon="▣" tone="mint" foot={`${pending} pending review`}/><Stat label="PUBLISHED POSTS" value={published} icon="check" tone="blue" foot="Scheduled and published status"/><Stat label="TOTAL REACH" value="—" icon="trend" tone="peach" foot="After analytics are connected"/></div>;
+function ShortcutN({ onNew }) {
+  useEffect(() => {
+    const onKey = (event) => {
+      const tag = event.target?.tagName;
+      if (event.key.toLowerCase() === "n" && !event.metaKey && !event.ctrlKey && !event.altKey && tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
+        onNew();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onNew]);
+  return null;
 }
-
-function Stat({ label, value, icon, tone, foot }) {
-  return <article className="stat-card"><div className="stat-top"><span className="stat-label">{label}</span><span className={`stat-icon ${tone}`}>{["video","check","trend"].includes(icon)?<Glyph name={icon}/>:icon}</span></div><div className="stat-value">{value}</div><div className="stat-foot"><span className="stat-muted">{foot}</span></div></article>;
-}
-
-function CreatePanel(props) {
-  const { file, fileId, uploading, generating, prompt, setPrompt, selectedPlatforms, togglePlatform, chooseFile, generate, fileRef, expanded, config } = props;
-  const [dragging, setDragging] = useState(false);
-  return <section className={`panel create-panel ${expanded?"expanded-create":""}`}>
-    <div className="panel-heading"><div><span className="section-kicker">{expanded?"STEP 1 · YOUR VIDEO":"LET'S MAKE SOMETHING"}</span><h2>{expanded?"Upload a video":"Start with a video"}</h2></div><span className="step-chip"><span>1</span> of 3</span></div>
-    <label className={`upload-zone ${dragging?"dragging":""}`} onDragOver={event=>{event.preventDefault();setDragging(true)}} onDragLeave={()=>setDragging(false)} onDrop={event=>{event.preventDefault();setDragging(false);chooseFile(event.dataTransfer.files?.[0])}}>
-      <input ref={fileRef} type="file" accept="video/mp4,video/quicktime,video/webm,video/x-m4v" hidden onChange={event=>chooseFile(event.target.files?.[0])}/>
-      <span className="upload-icon"><Glyph name="upload"/></span>
-      <strong>{uploading?"Uploading video…":file?"Video uploaded": "Drop your video here"}</strong>
-      <span>{file?file.name:"or "}<em>{!file&&"browse files"}</em>{!file&&" from your computer"}</span>
-      <small>MP4, MOV, WEBM or M4V · up to 2 GB · saved on this computer</small>
-      {file&&fileId&&<span className="upload-success">✓ Ready for draft generation</span>}
-    </label>
-    <button className="drive-import-button" onClick={()=>props.notify("Google Drive OAuth is not configured yet. Local video upload works now.")}><span className="drive-icon">G</span> or choose a video from <strong>Google Drive</strong></button>
-    <div className="prompt-block"><label htmlFor={expanded?"prompt-expanded":"prompt-main"}>TELL AI HOW TO EDIT <span className="optional-tag">OPTIONAL</span></label><textarea id={expanded?"prompt-expanded":"prompt-main"} rows={expanded?5:3} maxLength={500} value={prompt} onChange={event=>setPrompt(event.target.value)} placeholder="e.g. Make 2 square clips about the funniest moments. Use yellow subtitles near the top and keep the full frame visible."/><div className="prompt-bottom"><span><span className="tiny-sparkle">✦</span> Prompt can change clips, format, background and subtitles</span><span>{prompt.length} / 500</span></div></div>
-    <div className="create-footer"><div className="platform-selection"><span>CREATE FOR</span>{Object.entries(PLATFORMS).map(([key,platform])=><button type="button" key={key} className={`mini-platform ${selectedPlatforms.includes(key)?"selected":""}`} title={platform.name} onClick={()=>togglePlatform(key)}><span className={`platform-symbol ${platform.className}`}>{platform.icon}</span></button>)}</div><button className="button button-dark" disabled={!fileId||uploading||generating||!selectedPlatforms.length} onClick={generate}><span className="sparkles-button">{generating?"◌":"✦"}</span>{generating?"Editing video…":"Edit video"}<span className="button-arrow">→</span></button></div>
-    <div className="mode-note"><span>✦</span>{!config?"Connecting to the video editor…":!config.claude_configured?"Add an Anthropic API key in backend/.env to use Claude for prompt-based edits.":!config.local_transcription_available||!config.video_rendering_available?"Install the backend requirements and FFmpeg to enable transcription and clip rendering.":"Claude reads your prompt and sample frames. Whisper finds spoken words; FFmpeg renders supported edits."}</div>
-  </section>;
-}
-
-function PlatformIcons({ platforms = [] }) {
-  return <span className="platform-icons">{platforms.map(key=><span key={key} className={`platform-symbol ${PLATFORMS[key]?.className||""}`} title={PLATFORMS[key]?.name}>{PLATFORMS[key]?.icon||"•"}</span>)}</span>;
-}
-
-function Activity({ posts, onCreate }) {
-  if (!posts.length) return <div className="empty-state"><div className="empty-art"><i>▶</i><i>✦</i><i>▤</i></div><strong>Your content will show up here</strong><p>Upload a video and start building your first drafts.</p><button className="text-button empty-cta" onClick={onCreate}>Create your first clips →</button></div>;
-  return <div className="activity-list">{posts.slice(0,4).map(post=><div className="activity-item" key={post.id}><div className="queue-thumb"><span>▶</span></div><div><strong>{post.title}</strong><small>{post.source} · {post.duration}</small></div><Status status={post.status}/></div>)}</div>;
-}
-
-function ApprovalQueue({ posts, onApprove, onOpen, onSchedule }) {
-  const pending = posts.filter(post=>post.status==="review").slice(0,3);
-  return <section className="panel queue-panel"><div className="panel-heading"><div><span className="section-kicker">UP NEXT</span><h2>Approval queue <span className="heading-count">{posts.filter(post=>post.status==="review").length}</span></h2></div><button className="text-button" onClick={onOpen}>Open queue →</button></div>{pending.length?pending.map(post=><div className="queue-row" key={post.id}><div className="queue-thumb"><span>▶</span></div><div className="queue-info"><strong>{post.title}</strong><small><PlatformIcons platforms={post.platforms}/> {post.source} · {post.duration}</small></div><Status status={post.status}/><button className="tiny-button approve" onClick={()=>onApprove(post.id)}>Approve</button></div>):<div className="queue-empty"><span className="queue-empty-icon">☷</span><div><strong>Nothing waiting for approval</strong><p>New drafts will appear here after generation.</p></div><span className="queue-illustration">✦</span></div>}</section>;
-}
-
-function ReviewCard({ post, onApprove, onDiscard, onSchedule, onUpdateCopy }) {
-  return <article className="review-card"><div className="review-visual">{post.clip_url?<video className="review-video" controls preload="metadata" src={post.clip_url}/> : <><span className="review-play">▶</span><span className="review-length">NO CLIP</span></>}</div><div className="review-content"><div className="review-title-line"><h2>{post.title}</h2><Status status={post.status}/></div><div className="review-meta">From {post.source} · {post.duration} · <PlatformIcons platforms={post.platforms}/></div>{post.reason&&<p className="clip-reason">{post.reason}</p>}<div className="review-copy-grid">{post.platforms.map(platform=><label className="copy-card" key={platform}><span className="copy-card-heading"><i className={`platform-symbol ${PLATFORMS[platform]?.className}`}>{PLATFORMS[platform]?.icon}</i>{PLATFORMS[platform]?.name}</span><textarea defaultValue={post.copy?.[platform]||""} onBlur={event=>event.target.value!==post.copy?.[platform]&&onUpdateCopy(post,platform,event.target.value)} aria-label={`${PLATFORMS[platform]?.name} post text`}/></label>)}</div><div className="review-actions"><div className="review-action-left"><button className="tiny-button danger" onClick={()=>onDiscard(post.id)}>Discard</button></div><div className="review-action-right">{post.status==="review"&&<button className="tiny-button approve" onClick={()=>onApprove(post.id)}>✓ Approve</button>}{post.status==="approved"&&<button className="tiny-button schedule" onClick={()=>onSchedule(post)}>◷ Schedule</button>}{post.status==="scheduled"&&<span className="status-chip scheduled">◷ {formatDate(post.scheduled_at)}</span>}</div></div></div></article>;
-}
-
-function ScheduleList({ posts, onUnschedule }) {
-  const items = posts.filter(post=>post.status==="scheduled").sort((a,b)=>new Date(a.scheduled_at)-new Date(b.scheduled_at));
-  if (!items.length) return <div className="schedule-list panel"><Empty title="No posts scheduled yet" text="Approve a draft and choose when it should publish."/></div>;
-  return <div className="schedule-list panel">{items.map(post=><div className="scheduled-row" key={post.id}><div className="scheduled-date">{formatDate(post.scheduled_at)}<small>{formatTime(post.scheduled_at)}</small></div><div className="queue-thumb"><span>▶</span></div><div><strong>{post.title}</strong><div className="schedule-platforms">{post.platforms.map(key=><span key={key}>{PLATFORMS[key]?.name}</span>)}</div></div><button className="tiny-button" onClick={()=>onUnschedule(post)}>Unschedule</button></div>)}</div>;
-}
-
-function Channels({ accounts, onConnect }) {
-  const items = [
-    ["youtube","YouTube","Schedule Shorts and measure views and watch time."],
-    ["linkedin","LinkedIn","Share video posts with your professional network."],
-    ["x","X","Post clips with platform-ready copy and hashtags."],
-  ];
-  return <><div className="page-heading"><div><div className="eyebrow">CONNECTED ACCOUNTS</div><h1>Social accounts</h1><p className="heading-subtitle">Connect channels to publish approved clips automatically.</p></div></div><div className="channel-grid">{items.map(([key,title,desc])=>{const account=accounts?.[key]||{};return <article className="channel-card" key={key}><div className="channel-top"><span className={`channel-brand ${key}`}>{PLATFORMS[key].icon}</span><span className="channel-status">{account.connected?`Connected${account.display_name?` · ${account.display_name}`:""}`:"Not connected"}</span></div><h2>{title}</h2><p>{account.note||desc}</p><button className="button button-outline" onClick={()=>onConnect(key)}>{account.connected?"Manage account →":"Connect account →"}</button></article>})}</div><div className="security-note"><span>⌑</span><div><strong>Private sign-in</strong><p>Tokens are encrypted and saved on this computer. Each platform must allow the developer app and requested permissions.</p></div><span className="secure-lock">⌑ Encrypted tokens</span></div></>;
-}
-
-function ConnectModal({ platform, account, onClose, onDisconnect }) {
-  const name = PLATFORMS[platform]?.name || platform;
-  const redirect = `http://localhost:8000/api/social/${platform}/callback`;
-  const setup = {
-    youtube: "Create Google OAuth web credentials and enable YouTube Data API.",
-    x: "Create an X OAuth 2.0 web app with read/write and media permissions. X charges for creating posts.",
-    linkedin: "Create a LinkedIn app and request the Community Management posting permission; LinkedIn reviews access.",
-  }[platform];
-  return <div className="modal-backdrop" role="presentation" onMouseDown={event=>event.target===event.currentTarget&&onClose()}><div className="modal" role="dialog" aria-modal="true"><button className="modal-close" onClick={onClose} aria-label="Close"><Glyph name="close"/></button><span className="section-kicker">ACCOUNT CONNECTION</span><h2>{account?.connected?`${name} connected`:`Connect ${name}`}</h2><p>{account?.connected?`This app is connected to ${account.display_name||`your ${name} account`}.`:setup}</p><div className="connection-requirements"><strong>Developer app callback URL</strong><code>{redirect}</code><p>Add this exact address to the platform app. Put its client ID and secret in <code>backend/.env</code>, then restart FastAPI.</p>{platform==="x"&&<p>Each X post creation currently costs money. X publishing stays off until you deliberately enable it in the local .env.</p>}{platform==="linkedin"&&<p>LinkedIn may require business verification and app review before posting permission is granted.</p>}</div><div className="modal-actions">{account?.connected?<button className="button button-soft" onClick={onDisconnect}>Disconnect</button>:<button className="button button-primary" disabled={!account?.configured} onClick={()=>window.location.assign(`/api/social/${platform}/connect`)}>{account?.configured?`Continue to ${name} →`:"Add developer app details first"}</button>}<button className="button button-soft" onClick={onClose}>Close</button></div></div></div>;
-}
-
-function Reports({ posts, notify }) {
-  const published = posts.filter(post=>post.status==="published").length;
-  return <><div className="page-heading"><div><div className="eyebrow">THE NUMBERS</div><h1>Weekly report</h1><p className="heading-subtitle">See how your content is performing across platforms.</p></div><button className="button button-soft" onClick={()=>notify("Analytics APIs are not connected yet.")}>Download report ↓</button></div><div className="report-callout"><span className="report-callout-icon">✦</span><div><strong>Your first report is on its way</strong><p>Connect social accounts and publish posts to collect weekly performance data.</p></div><span className="report-callout-tag">EVERY MONDAY</span></div><div className="stats-grid report-stats"><Stat label="TOTAL VIEWS" value="—" icon="trend" tone="purple" foot="Analytics not connected"/><Stat label="ENGAGEMENT" value="—" icon="check" tone="mint" foot="Likes, comments and shares"/><Stat label="PUBLISHED POSTS" value={published} icon="video" tone="blue" foot="Across platforms"/></div><div className="report-grid"><section className="panel chart-panel"><div className="panel-heading"><div><span className="section-kicker">PERFORMANCE</span><h2>Views over time</h2></div><span className="period-selector">Last 7 days⌄</span></div><div className="chart-placeholder"><div className="chart-y-labels"><span>4k</span><span>3k</span><span>2k</span><span>1k</span><span>0</span></div><svg viewBox="0 0 680 210" preserveAspectRatio="none" aria-label="Example chart"><defs><linearGradient id="fill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#7964f6" stopOpacity=".18"/><stop offset="100%" stopColor="#7964f6" stopOpacity="0"/></linearGradient></defs><path d="M0 172 C42 156 55 162 94 137 S155 154 190 115 S245 133 285 93 S345 121 385 75 S450 93 490 51 S555 68 594 31 S642 54 680 12 V210 H0Z" fill="url(#fill)"/><path d="M0 172 C42 156 55 162 94 137 S155 154 190 115 S245 133 285 93 S345 121 385 75 S450 93 490 51 S555 68 594 31 S642 54 680 12" fill="none" stroke="#7964f6" strokeWidth="3" strokeDasharray="7 8"/></svg><div className="chart-empty-overlay"><span>Example only · no analytics data</span></div><div className="chart-x-labels"><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span></div></div></section><section className="panel platform-panel"><div className="panel-heading"><div><span className="section-kicker">BY PLATFORM</span><h2>Where viewers are</h2></div></div><div className="platform-report-empty"><span>◌</span><strong>Connect your accounts</strong><p>Platform insights will show here when analytics are configured.</p></div></section></div></>;
-}
-
-function Status({ status }) {
-  const label = { review: "Needs review", approved: "Approved", scheduled: "Scheduled", published: "Published", failed: "Needs attention" }[status] || status;
-  return <span className={`status-chip ${status}`}>{label}</span>;
-}
-
-function HowStep({ number, title, text }) {
-  return <div className="how-step"><span>{number}</span><div><strong>{title}</strong><p>{text}</p></div></div>;
-}
-
-function Empty({ title, text, action, actionText }) {
-  return <div className="large-empty"><div className="empty-art large"><i>▶</i><i>✦</i><i>▤</i></div><h2>{title}</h2><p>{text}</p>{action&&<button className="button button-primary" onClick={action}>{actionText} →</button>}</div>;
-}
-
-function formatDate(value) {
-  if (!value) return "";
-  return new Date(value).toLocaleDateString([], { month: "short", day: "numeric", weekday: "short" });
-}
-
-function formatTime(value) {
-  if (!value) return "";
-  return new Date(value).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-}
-
-export default App;

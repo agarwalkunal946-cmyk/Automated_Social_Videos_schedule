@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -21,9 +22,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from app import social
+from app import ai, captions, social
 
 
+logger = logging.getLogger("clipflow")
 ROOT_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT_DIR / "data"
 UPLOAD_DIR = DATA_DIR / "uploads"
@@ -39,47 +41,54 @@ CLIP_DIR.mkdir(parents=True, exist_ok=True)
 async def publish_worker() -> None:
     while True:
         await asyncio.sleep(15)
-        now = datetime.now(timezone.utc)
-        async with storage_lock:
-            posts = read_posts()
-            due = [
-                dict(post)
-                for post in posts
-                if post.get("status") == "scheduled"
-                and post.get("scheduled_at")
-                and datetime.fromisoformat(post["scheduled_at"]).astimezone(timezone.utc) <= now
-            ]
-        for due_post in due:
-            post_id = due_post.get("id", "")
-            clip_path = CLIP_DIR / f"{post_id}.mp4"
-            platform_results = due_post.setdefault("platform_results", {})
-            if not clip_path.is_file():
-                for platform in due_post.get("platforms", []):
-                    if platform_results.get(platform, {}).get("status") in {"published", "scheduled", "failed"}:
-                        continue
-                    platform_results[platform] = {"status": "failed", "error": "Rendered clip file is missing."}
-            else:
-                for platform in due_post.get("platforms", []):
-                    if platform == "youtube" or platform_results.get(platform, {}).get("status") in {"published", "scheduled", "failed"}:
-                        continue
-                    try:
-                        platform_results[platform] = await social.publish_due(platform, due_post, clip_path)
-                    except Exception as error:
-                        platform_results[platform] = {"status": "failed", "error": str(error)[:400]}
-            async with storage_lock:
-                current = read_posts()
-                post = next((item for item in current if item.get("id") == post_id), None)
-                if not post or post.get("status") != "scheduled":
+        try:
+            await publish_due_posts()
+        except Exception:  # keep the scheduler alive; one bad post must not stop the others
+            logger.exception("Publish worker error")
+
+
+async def publish_due_posts() -> None:
+    now = datetime.now(timezone.utc)
+    async with storage_lock:
+        posts = read_posts()
+        due = [
+            dict(post)
+            for post in posts
+            if post.get("status") == "scheduled"
+            and post.get("scheduled_at")
+            and datetime.fromisoformat(post["scheduled_at"]).astimezone(timezone.utc) <= now
+        ]
+    for due_post in due:
+        post_id = due_post.get("id", "")
+        clip_path = CLIP_DIR / f"{post_id}.mp4"
+        platform_results = due_post.setdefault("platform_results", {})
+        if not clip_path.is_file():
+            for platform in due_post.get("platforms", []):
+                if platform_results.get(platform, {}).get("status") in {"published", "scheduled", "failed"}:
                     continue
-                post["platform_results"] = platform_results
-                states = [platform_results.get(key, {}).get("status") for key in post.get("platforms", [])]
-                if states and all(state in {"published", "scheduled"} for state in states):
-                    post["status"] = "published"
-                    post["published_at"] = utc_now()
-                elif any(state == "failed" for state in states):
-                    post["status"] = "failed"
-                post["updated_at"] = utc_now()
-                write_posts(current)
+                platform_results[platform] = {"status": "failed", "error": "Rendered clip file is missing."}
+        else:
+            for platform in due_post.get("platforms", []):
+                if platform == "youtube" or platform_results.get(platform, {}).get("status") in {"published", "scheduled", "failed"}:
+                    continue
+                try:
+                    platform_results[platform] = await social.publish_due(platform, due_post, clip_path)
+                except Exception as error:
+                    platform_results[platform] = {"status": "failed", "error": str(error)[:400]}
+        async with storage_lock:
+            current = read_posts()
+            post = next((item for item in current if item.get("id") == post_id), None)
+            if not post or post.get("status") != "scheduled":
+                continue
+            post["platform_results"] = platform_results
+            states = [platform_results.get(key, {}).get("status") for key in post.get("platforms", [])]
+            if states and all(state in {"published", "scheduled"} for state in states):
+                post["status"] = "published"
+                post["published_at"] = utc_now()
+            elif any(state == "failed" for state in states):
+                post["status"] = "failed"
+            post["updated_at"] = utc_now()
+            write_posts(current)
 
 
 @asynccontextmanager
@@ -106,13 +115,26 @@ app.add_middleware(
 )
 
 storage_lock = asyncio.Lock()
+# In-memory progress for running edits, so the website can show which step is running.
+_progress: dict[str, dict[str, Any]] = {}
+
+
+def set_progress(job_id: str | None, stage: str, detail: str = "", current: int = 0, total: int = 0) -> None:
+    if not job_id:
+        return
+    now = time.time()
+    for key, value in list(_progress.items()):
+        if value["updated"] < now - 3600:
+            _progress.pop(key, None)
+    _progress[job_id] = {"stage": stage, "detail": detail, "current": current, "total": total, "updated": now}
 
 
 class GenerateRequest(BaseModel):
     file_id: str
     prompt: str = Field(default="", max_length=2000)
-    platforms: list[str] = Field(default_factory=lambda: ["instagram", "youtube"])
+    platforms: list[str] = Field(default_factory=lambda: ["youtube"])
     clip_count: int = Field(default=6, ge=1, le=6)
+    job_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{8,64}$")
 
 
 class UpdatePostRequest(BaseModel):
@@ -149,21 +171,8 @@ def find_video(file_id: str) -> Path | None:
     return None
 
 
-def parse_model_json(text: str) -> dict[str, Any]:
-    cleaned = text.strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE)
-    start, end = cleaned.find("{"), cleaned.rfind("}")
-    if start < 0 or end <= start:
-        raise ValueError("Claude response did not contain JSON.")
-    parsed = json.loads(cleaned[start : end + 1])
-    if not isinstance(parsed, dict):
-        raise ValueError("Claude response was not a JSON object.")
-    return parsed
-
-
 def transcribe_video_sync(video_path: Path) -> tuple[list[dict[str, Any]], float]:
-    """Transcribe speech locally; Claude receives the words and timestamps, not the raw video."""
+    """Transcribe speech locally; the editor works from these words and timestamps."""
     try:
         from faster_whisper import WhisperModel
     except ImportError as error:
@@ -214,17 +223,6 @@ def srt_time(seconds: float) -> str:
     return f"{hours:02}:{minutes:02}:{whole_seconds:02},{millis:03}"
 
 
-def subtitles_for_clip(transcript: list[dict[str, Any]], start: float, end: float) -> str:
-    entries: list[str] = []
-    for segment in transcript:
-        segment_start = max(float(segment["start"]), start)
-        segment_end = min(float(segment["end"]), end)
-        text = str(segment.get("text", "")).replace("\n", " ").strip()
-        if text and segment_end > segment_start:
-            entries.append(f"{len(entries) + 1}\n{srt_time(segment_start - start)} --> {srt_time(segment_end - start)}\n{text}\n")
-    return "\n".join(entries)
-
-
 def render_clip(
     video_path: Path,
     output_path: Path,
@@ -236,40 +234,38 @@ def render_clip(
     if not shutil.which("ffmpeg"):
         raise HTTPException(status_code=503, detail="Install FFmpeg before rendering clips.")
     duration = end - start
+    width, height = {"9:16": (1080, 1920), "16:9": (1920, 1080), "1:1": (1080, 1080)}[settings["aspect_ratio"]]
     with tempfile.TemporaryDirectory(prefix="render-", dir=CLIP_DIR) as temp_dir:
-        subtitle_path = Path(temp_dir) / "captions.srt"
-        subtitle_path.write_text(subtitles_for_clip(transcript, start, end), encoding="utf-8")
-        escaped_srt = str(subtitle_path).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace(",", "\\,")
-        width, height = {"9:16": (1080, 1920), "16:9": (1920, 1080), "1:1": (1080, 1080)}[settings["aspect_ratio"]]
         background = settings["background"]
         if background == "blurred":
             filters = (
                 f"[0:v]split=2[bg][fg];[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
                 f"crop={width}:{height},boxblur=24:10[bg];"
                 f"[fg]scale={width}:{height}:force_original_aspect_ratio=decrease[fg];"
-                "[bg][fg]overlay=(W-w)/2:(H-h)/2"
+                "[bg][fg]overlay=(W-w)/2:(H-h)/2[base]"
             )
         elif background == "crop":
-            filters = f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
+            filters = f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}[base]"
         else:
-            filters = f"[0:v]scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
+            filters = f"[0:v]scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black[base]"
 
-        if settings["subtitles"]:
-            subtitle_colors = {"white": "&H00FFFFFF", "yellow": "&H0000FFFF", "black": "&H00000000"}
-            alignment = {"bottom": (2, 110), "center": (5, 0), "top": (8, 90)}[settings["subtitle_position"]]
-            primary = subtitle_colors[settings["subtitle_color"]]
-            outline = subtitle_colors[settings["subtitle_outline"]]
-            size_scale = {"small": 0.018, "medium": 0.026, "large": 0.036}[settings["subtitle_size"]]
-            font_size = max(20, round(height * size_scale))
-            filters += (
-                f",subtitles='{escaped_srt}':force_style='FontName=Arial,FontSize={font_size},PrimaryColour={primary},"
-                f"OutlineColour={outline},BorderStyle=1,Outline=2,Shadow=1,Alignment={alignment[0]},MarginV={alignment[1]}'"
-            )
-        filters += "[v]"
-        command = [
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{start:.3f}", "-i", str(video_path),
-            "-t", f"{duration:.3f}", "-filter_complex", filters, "-map", "[v]", "-map", "0:a?",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-c:a", "aac", "-b:a", "128k",
+        # Captions are PNG overlays, so they work even when FFmpeg was built without libass.
+        overlays = (
+            captions.build_overlays(transcript, start, end, width, height, settings, Path(temp_dir))
+            if settings["subtitles"] else []
+        )
+        previous = "base"
+        for index, (_, cap_start, cap_end, y) in enumerate(overlays):
+            filters += f";[{previous}][{index + 1}:v]overlay=x=0:y={y}:enable='between(t,{cap_start:.3f},{cap_end:.3f})'[c{index}]"
+            previous = f"c{index}"
+        filters += f";[{previous}]format=yuv420p[v]"
+
+        command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{start:.3f}", "-t", f"{duration:.3f}", "-i", str(video_path)]
+        for path, *_ in overlays:
+            command += ["-i", str(path)]
+        command += [
+            "-filter_complex", filters, "-map", "[v]", "-map", "0:a?",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-c:a", "aac", "-b:a", "128k",
             "-movflags", "+faststart", str(output_path),
         ]
         result = subprocess.run(command, capture_output=True, text=True, timeout=900, check=False)
@@ -279,88 +275,6 @@ def render_clip(
         raise HTTPException(status_code=422, detail=f"Could not render clip: {reason[:300]}")
 
 
-def sample_video_frames(video_path: Path, duration: float) -> list[dict[str, Any]]:
-    """Give Claude a few representative stills so visual edit requests have context."""
-    count = min(6, max(2, int(duration // 30)))
-    timestamps = [duration * fraction for fraction in [i / (count + 1) for i in range(1, count + 1)]]
-    frames: list[dict[str, Any]] = []
-    with tempfile.TemporaryDirectory(prefix="frames-", dir=CLIP_DIR) as temp_dir:
-        for index, seconds in enumerate(timestamps):
-            frame_path = Path(temp_dir) / f"frame-{index}.jpg"
-            result = subprocess.run(
-                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{seconds:.2f}", "-i", str(video_path),
-                 "-frames:v", "1", "-vf", "scale=768:768:force_original_aspect_ratio=decrease", "-q:v", "6", str(frame_path)],
-                capture_output=True,
-                text=True,
-                timeout=45,
-                check=False,
-            )
-            if result.returncode == 0 and frame_path.is_file():
-                frames.append({"seconds": round(seconds, 1), "data": base64.b64encode(frame_path.read_bytes()).decode("ascii")})
-    return frames
-
-
-async def claude_edit_plan(
-    prompt: str,
-    platforms: list[str],
-    transcript: list[dict[str, Any]],
-    max_clips: int,
-    video_duration: float,
-    frames: list[dict[str, Any]],
-) -> dict[str, Any]:
-    api_key = os.getenv("ANTHROPIC_API_KEY")
-    if not api_key:
-        raise HTTPException(status_code=503, detail="Add your Anthropic API key to backend/.env, then restart FastAPI.")
-
-    model = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-6")
-    user_message = f"""Act as a video editor. Follow the user's creative direction to plan real edits for this video.
-User's editing prompt: {prompt or 'Create 3 distinct, engaging short clips from the strongest complete moments. Use a 9:16 vertical canvas, keep the full picture visible on a blurred background, and add readable English subtitles.'}
-Available platform keys: {', '.join(platforms)}
-Video duration in seconds: {video_duration:.2f}
-Return up to {max_clips} clips. If the user asks for a specific number, use that number when the source has enough distinct material; otherwise make 3. Do not repeat or pad weak moments.
-Timestamped transcript (seconds):\n{json.dumps(transcript, ensure_ascii=False)[:70_000]}
-
-Return only valid JSON in this schema:
-{{"settings":{{"aspect_ratio":"9:16","background":"blurred","subtitles":true,"subtitle_color":"white","subtitle_outline":"black","subtitle_position":"bottom","subtitle_size":"medium","warnings":[]}},"clips":[{{"title":"short title","hook":"opening line from the actual dialogue","start_seconds":12.3,"end_seconds":42.5,"reason":"why this moment fits the user's prompt","copy":{{"platform-key":"platform-specific post text"}}}}]}}
-Choose settings from these supported options: aspect_ratio is 9:16, 16:9, or 1:1; background is blurred, crop, or fit; subtitles is true/false; subtitle_color is white, yellow, or black; subtitle_outline is black or white; subtitle_position is bottom, center, or top; subtitle_size is small, medium, or large. Use the user's requested settings when clear; otherwise use the defaults shown in the schema. Put requested effects this editor cannot do (for example, adding new music or generated footage) in warnings instead of claiming they were applied.
-If the user does not request a duration, prefer 20–45 seconds when the source has enough material; shorter clips are okay when needed to preserve one complete thought. Use only timestamps inside the source video. Keep selections continuous and self-contained, respect requested duration where possible, preserve the original spoken words, and choose dialogue supported by the transcript. Use the sampled images to understand visual context and follow visual framing requests where supported settings allow. Write platform copy without adding unsupported factual claims."""
-
-    content_blocks: list[dict[str, Any]] = [{"type": "text", "text": user_message}]
-    for frame in frames:
-        content_blocks.extend([
-            {"type": "text", "text": f"Video frame sampled at approximately {frame['seconds']} seconds:"},
-            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": frame["data"]}},
-        ])
-
-    async with httpx.AsyncClient(timeout=60) as client:
-        response = await client.post(
-            "https://api.anthropic.com/v1/messages",
-            headers={
-                "x-api-key": api_key,
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            },
-            json={
-                "model": model,
-                "max_tokens": 3000,
-                "messages": [{"role": "user", "content": content_blocks}],
-            },
-        )
-    if response.is_error:
-        raise HTTPException(status_code=502, detail=f"Claude API returned {response.status_code}. Check the backend API key and model setting.")
-    content = response.json().get("content", [])
-    text = "\n".join(block.get("text", "") for block in content if block.get("type") == "text")
-    try:
-        data = parse_model_json(text)
-        clips = data.get("clips")
-        if not isinstance(clips, list) or not clips or len(clips) > max_clips:
-            raise ValueError("Claude did not return a usable clip plan.")
-        settings = data.get("settings") if isinstance(data.get("settings"), dict) else {}
-        return {"clips": clips, "settings": settings}
-    except (ValueError, json.JSONDecodeError) as error:
-        raise HTTPException(status_code=502, detail=f"Could not read Claude's draft response: {error}") from error
-
-
 @app.get("/api/health")
 async def health() -> dict[str, str]:
     return {"status": "ok", "service": "clipflow-api"}
@@ -368,9 +282,11 @@ async def health() -> dict[str, str]:
 
 @app.get("/api/config")
 async def config() -> dict[str, Any]:
+    engine = await ai.status()
     return {
-        "mode": "claude-video-edit" if os.getenv("ANTHROPIC_API_KEY") else "demo",
-        "claude_configured": bool(os.getenv("ANTHROPIC_API_KEY")),
+        "mode": "free-ai-edit",
+        "ai": engine,
+        "ai_ready": True,
         "transcription_configured": _faster_whisper_available(),
         "local_transcription_available": _faster_whisper_available(),
         "video_rendering_available": shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None,
@@ -462,15 +378,37 @@ async def weekly_report() -> dict[str, Any]:
         "published_posts": len(published),
         "platforms": {
             platform: sum(1 for post in published if post.get("platform_results", {}).get(platform, {}).get("status") == "published")
-            for platform in ("youtube", "x", "linkedin")
+            for platform in ("youtube", "linkedin", "x", "instagram")
         },
         "analytics_available": False,
         "message": "Publishing status is tracked. View and engagement counts require each platform's analytics permission.",
     }
 
 
+@app.get("/api/progress/{job_id}")
+async def get_progress(job_id: str) -> dict[str, Any]:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", job_id):
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return _progress.get(job_id) or {"stage": "waiting", "detail": "", "current": 0, "total": 0, "updated": time.time()}
+
+
 @app.post("/api/generate")
 async def generate_drafts(request: GenerateRequest) -> dict[str, Any]:
+    set_progress(request.job_id, "starting", "Checking your video")
+    try:
+        result = await _generate_drafts(request)
+    except HTTPException as error:
+        set_progress(request.job_id, "error", str(error.detail))
+        raise
+    except Exception:
+        set_progress(request.job_id, "error", "Unexpected error while editing the video.")
+        raise
+    count = len(result["posts"])
+    set_progress(request.job_id, "done", f"{count} clips ready", count, count)
+    return result
+
+
+async def _generate_drafts(request: GenerateRequest) -> dict[str, Any]:
     if not re.fullmatch(r"[a-f0-9]{32}", request.file_id):
         raise HTTPException(status_code=400, detail="Upload a video before generating drafts.")
     video_path = find_video(request.file_id)
@@ -479,17 +417,21 @@ async def generate_drafts(request: GenerateRequest) -> dict[str, Any]:
     supported = [platform for platform in request.platforms if platform in {"instagram", "youtube", "linkedin", "x"}]
     if not supported:
         raise HTTPException(status_code=400, detail="Choose at least one supported platform.")
-    if not os.getenv("ANTHROPIC_API_KEY"):
-        raise HTTPException(status_code=503, detail="Add your Anthropic API key to backend/.env, then restart FastAPI.")
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         raise HTTPException(status_code=503, detail="Install FFmpeg and ffprobe before making video clips.")
 
+    set_progress(request.job_id, "transcribing", "Whisper is listening to the speech")
     transcript, _ = await asyncio.to_thread(transcribe_video_sync, video_path)
     video_duration = await asyncio.to_thread(ffprobe_duration, video_path)
-    frames = await asyncio.to_thread(sample_video_frames, video_path, video_duration)
-    plan = await claude_edit_plan(request.prompt, supported, transcript, request.clip_count, video_duration, frames)
+    set_progress(request.job_id, "analyzing", "Scoring every sentence for strong, complete moments")
+    engine = await ai.status()
+    set_progress(request.job_id, "planning", f"{engine['label']} is choosing clips and writing captions")
+    try:
+        plan = await ai.plan_edit(request.prompt, supported, transcript, request.clip_count, video_duration)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     clips = plan["clips"]
-    raw_settings = plan["settings"]
+    raw_settings = {**plan["settings"], "warnings": plan["warnings"]}
     settings = {
         "aspect_ratio": raw_settings.get("aspect_ratio") if raw_settings.get("aspect_ratio") in {"9:16", "16:9", "1:1"} else "9:16",
         "background": raw_settings.get("background") if raw_settings.get("background") in {"blurred", "crop", "fit"} else "blurred",
@@ -506,9 +448,9 @@ async def generate_drafts(request: GenerateRequest) -> dict[str, Any]:
             start = max(0.0, float(item["start_seconds"]))
             end = min(video_duration, float(item["end_seconds"]))
         except (KeyError, TypeError, ValueError) as error:
-            raise HTTPException(status_code=502, detail="Claude returned clip times that could not be read.") from error
+            raise HTTPException(status_code=500, detail="The editor produced clip times that could not be read.") from error
         if end <= start or end - start < 3:
-            raise HTTPException(status_code=502, detail="Claude returned a clip with an invalid time range. Try again with a clearer prompt.")
+            raise HTTPException(status_code=500, detail="The editor produced a clip with an invalid time range. Try a different prompt.")
         validated.append((item, start, end))
 
     now = utc_now()
@@ -520,9 +462,10 @@ async def generate_drafts(request: GenerateRequest) -> dict[str, Any]:
     posts: list[dict[str, Any]] = []
     created_clip_paths: list[Path] = []
     try:
-        for model_draft, start, end in validated:
+        for index, (model_draft, start, end) in enumerate(validated):
             post_id = uuid.uuid4().hex
             clip_path = CLIP_DIR / f"{post_id}.mp4"
+            set_progress(request.job_id, "rendering", f"Rendering clip {index + 1} of {len(validated)}", index, len(validated))
             await asyncio.to_thread(render_clip, video_path, clip_path, transcript, start, end, settings)
             created_clip_paths.append(clip_path)
             title = str(model_draft.get("title") or "Video highlight")[:140]
@@ -545,6 +488,7 @@ async def generate_drafts(request: GenerateRequest) -> dict[str, Any]:
                 "clip_url": f"/api/clips/{post_id}",
                 "clip_rendered": True,
                 "edit_settings": settings,
+                "engine": plan["engine"],
                 "status": "review",
                 "scheduled_at": None,
                 "created_at": now,
@@ -559,7 +503,7 @@ async def generate_drafts(request: GenerateRequest) -> dict[str, Any]:
     async with storage_lock:
         existing = read_posts()
         write_posts(posts + existing)
-    return {"posts": posts, "mode": "claude-video-edit", "warnings": warnings}
+    return {"posts": posts, "mode": "free-ai-edit", "engine": plan["engine"], "warnings": warnings}
 
 
 @app.patch("/api/posts/{post_id}")
@@ -602,7 +546,10 @@ async def update_post(post_id: str, request: UpdatePostRequest) -> dict[str, Any
     if normalized_schedule is None:
         return post
 
-    platforms = list(post.get("platforms", []))
+    enabled = social.enabled_platforms()
+    platforms = [platform for platform in post.get("platforms", []) if platform in enabled]
+    if not platforms:
+        raise HTTPException(status_code=409, detail="This clip only targets platforms that are switched off for now. Edit the video again for YouTube or LinkedIn.")
     await social.ensure_schedulable(platforms)
     results: dict[str, dict[str, str]] = {}
     if "youtube" in platforms:
@@ -625,6 +572,7 @@ async def update_post(post_id: str, request: UpdatePostRequest) -> dict[str, Any
         if current is None:
             raise HTTPException(status_code=404, detail="Draft not found.")
         current["status"] = "scheduled"
+        current["platforms"] = platforms  # switched-off platforms (X, Instagram) are skipped
         current["scheduled_at"] = normalized_schedule.isoformat()
         current["platform_results"] = results
         current["updated_at"] = utc_now()
@@ -633,11 +581,73 @@ async def update_post(post_id: str, request: UpdatePostRequest) -> dict[str, Any
 
 
 @app.delete("/api/posts/{post_id}")
-async def delete_post(post_id: str) -> dict[str, bool]:
+async def delete_post(post_id: str, everywhere: bool = False) -> dict[str, Any]:
+    """Remove a clip from the app and its file. With everywhere=true, also delete it from YouTube/LinkedIn."""
+    async with storage_lock:
+        post = next((item for item in read_posts() if item.get("id") == post_id), None)
+    if post is None:
+        raise HTTPException(status_code=404, detail="Clip not found.")
+
+    removed_from: list[str] = []
+    manual: list[str] = []  # platforms whose API can't delete (Instagram): the person deletes it there
+    if everywhere:
+        errors: list[str] = []
+        for platform, result in (post.get("platform_results") or {}).items():
+            if not result.get("external_id") or result.get("status") not in {"scheduled", "published"}:
+                continue
+            try:
+                await social.delete_remote(platform, result["external_id"])
+                removed_from.append(platform)
+            except social.ManualDeleteRequired:
+                manual.append(platform)
+            except HTTPException as error:
+                errors.append(str(error.detail))
+            except Exception as error:
+                errors.append(str(error)[:200])
+        if errors:
+            # Keep the clip so the person can retry; nothing is half-deleted from the app's side.
+            raise HTTPException(status_code=502, detail=f"Not deleted: {' '.join(errors)}")
+
     async with storage_lock:
         posts = read_posts()
-        updated = [item for item in posts if item.get("id") != post_id]
-        if len(updated) == len(posts):
-            raise HTTPException(status_code=404, detail="Draft not found.")
-        write_posts(updated)
+        write_posts([item for item in posts if item.get("id") != post_id])
+    (CLIP_DIR / f"{post_id}.mp4").unlink(missing_ok=True)
+    return {"deleted": True, "removed_from": removed_from, "manual": manual}
+
+
+@app.get("/api/uploads")
+async def list_uploads() -> list[dict[str, Any]]:
+    """Source videos stored on this computer, newest first."""
+    async with storage_lock:
+        posts = read_posts()
+    uploads = []
+    for meta_path in UPLOAD_DIR.glob("*.meta.json"):
+        file_id = meta_path.name.split(".")[0]
+        video = find_video(file_id)
+        if video is None:
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            meta = {}
+        uploads.append({
+            "file_id": file_id,
+            "filename": meta.get("filename", video.name),
+            "size_bytes": video.stat().st_size,
+            "uploaded_at": datetime.fromtimestamp(video.stat().st_mtime, timezone.utc).isoformat(),
+            "clips": sum(1 for post in posts if post.get("source_id") == file_id),
+        })
+    return sorted(uploads, key=lambda item: item["uploaded_at"], reverse=True)
+
+
+@app.delete("/api/uploads/{file_id}")
+async def delete_upload(file_id: str) -> dict[str, bool]:
+    """Delete an uploaded source video. Clips already made from it are separate files and stay."""
+    if not re.fullmatch(r"[a-f0-9]{32}", file_id):
+        raise HTTPException(status_code=404, detail="Video not found.")
+    video = find_video(file_id)
+    if video is None:
+        raise HTTPException(status_code=404, detail="Video not found.")
+    video.unlink(missing_ok=True)
+    (UPLOAD_DIR / f"{file_id}.meta.json").unlink(missing_ok=True)
     return {"deleted": True}
