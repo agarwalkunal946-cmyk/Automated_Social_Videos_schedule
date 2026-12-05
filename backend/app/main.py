@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -17,9 +19,9 @@ from typing import Any
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from app import ai, captions, social
@@ -106,9 +108,53 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="Clipflow API", version="0.2.0", lifespan=lifespan)
 app.include_router(social.router)
+
+
+def _app_password() -> str:
+    return os.getenv("APP_PASSWORD", "").strip()
+
+
+def _session_token(password: str) -> str:
+    """Derived from APP_PASSWORD, so the password itself never travels in URLs."""
+    return hmac.new(password.encode("utf-8"), b"clipflow-session-v1", hashlib.sha256).hexdigest()
+
+
+# Open without the password: the health check, signing in, and the OAuth return trip from a platform
+# (that request comes from the platform's redirect and is protected by its one-time state value).
+_PUBLIC_API_PATHS = {"/api/health", "/api/auth/login"}
+_OAUTH_CALLBACK = re.compile(r"/api/social/[a-z]+/callback")
+
+
+@app.middleware("http")
+async def require_app_password(request: Request, call_next):
+    """When APP_PASSWORD is set (hosted use), every API call needs the session token.
+
+    Browser-opened URLs (video tags, sign-in links) cannot send headers, so they pass it as ?token=.
+    Without APP_PASSWORD (local use) nothing changes.
+    """
+    password = _app_password()
+    path = request.url.path
+    if (
+        not password
+        or request.method == "OPTIONS"
+        or not path.startswith("/api/")
+        or path in _PUBLIC_API_PATHS
+        or _OAUTH_CALLBACK.fullmatch(path)
+    ):
+        return await call_next(request)
+    header = request.headers.get("authorization", "")
+    supplied = header[7:].strip() if header.lower().startswith("bearer ") else request.query_params.get("token", "")
+    if supplied and hmac.compare_digest(supplied.encode("utf-8"), _session_token(password).encode("utf-8")):
+        return await call_next(request)
+    return JSONResponse({"detail": "Password required."}, status_code=401)
+
+
+# Added after the password check so CORS wraps it: a 401 still reaches the website with CORS headers.
+_frontend_origins = {os.getenv("FRONTEND_URL", "").strip().rstrip("/")}
+_frontend_origins.update(origin.strip().rstrip("/") for origin in os.getenv("CORS_ORIGINS", "").split(","))
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", *sorted(origin for origin in _frontend_origins if origin)],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -276,8 +322,23 @@ def render_clip(
 
 
 @app.get("/api/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok", "service": "clipflow-api"}
+async def health() -> dict[str, Any]:
+    return {"status": "ok", "service": "clipflow-api", "password_required": bool(_app_password())}
+
+
+class LoginRequest(BaseModel):
+    password: str = Field(default="", max_length=200)
+
+
+@app.post("/api/auth/login")
+async def auth_login(request: LoginRequest) -> dict[str, Any]:
+    password = _app_password()
+    if not password:
+        return {"token": "", "password_required": False}
+    if not hmac.compare_digest(request.password.strip().encode("utf-8"), password.encode("utf-8")):
+        await asyncio.sleep(1.0)  # slows down password guessing
+        raise HTTPException(status_code=401, detail="Wrong password.")
+    return {"token": _session_token(password), "password_required": True}
 
 
 @app.get("/api/config")

@@ -1,6 +1,6 @@
 import { Modal, Button } from "./ui.jsx";
 import { Icon, PlatformLogo } from "./icons.jsx";
-import { PLATFORMS } from "../lib/api.js";
+import { PLATFORMS, connectUrl } from "../lib/api.js";
 
 export const SETUP = {
   youtube: {
@@ -82,7 +82,7 @@ export default function ConnectModal({ platform, account, onClose, onDisconnect,
               variant="primary"
               iconRight="arrowRight"
               disabled={!configured}
-              onClick={() => window.location.assign(`/api/social/${platform}/connect`)}
+              onClick={() => window.location.assign(connectUrl(platform))}
             >
               {!enabled ? "Coming soon" : configured ? `Sign in with ${info.name}` : "Add app keys first"}
             </Button>

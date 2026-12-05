@@ -1,4 +1,57 @@
-export const API = "/api";
+// Empty locally (Vite proxies /api to FastAPI). On hosting, set VITE_API_URL to the backend's address.
+const BACKEND = (import.meta.env.VITE_API_URL || "").trim().replace(/\/+$/, "");
+export const API = `${BACKEND}/api`;
+
+/* ---------- password lock (only when the backend sets APP_PASSWORD) ---------- */
+
+const TOKEN_KEY = "clipflow.session";
+export const AUTH_EVENT = "clipflow:auth-required";
+
+export function authToken() {
+  try { return localStorage.getItem(TOKEN_KEY) || ""; } catch { return ""; }
+}
+
+export function setAuthToken(token) {
+  try {
+    if (token) localStorage.setItem(TOKEN_KEY, token);
+    else localStorage.removeItem(TOKEN_KEY);
+  } catch { /* private mode: stays signed in for this tab only */ }
+}
+
+function withAuth(headers = {}) {
+  const token = authToken();
+  return token ? { ...headers, Authorization: `Bearer ${token}` } : headers;
+}
+
+/** Full backend URL for addresses the browser opens itself (video tags, downloads, sign-in pages). */
+export function backendUrl(path) {
+  if (typeof path !== "string" || !path.startsWith("/api/")) return path;
+  const token = authToken();
+  return `${BACKEND}${path}${token ? `${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}` : ""}`;
+}
+
+export function connectUrl(platform) {
+  return backendUrl(`/api/social/${platform}/connect`);
+}
+
+const MEDIA_KEYS = new Set(["clip_url", "media_url"]);
+
+/** The backend returns media paths like /api/clips/<id>; point them at the backend with the session token. */
+function resolveMedia(value) {
+  if (Array.isArray(value)) return value.map(resolveMedia);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, MEDIA_KEYS.has(key) ? backendUrl(item) : resolveMedia(item)]));
+}
+
+export async function login(password) {
+  const body = await api("/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password }),
+  });
+  setAuthToken(body?.token || "");
+  return body;
+}
 
 export const PLATFORMS = {
   youtube: { name: "YouTube", long: "YouTube Shorts", limit: 5000 },
@@ -20,14 +73,20 @@ export const STATUS_LABELS = {
 };
 
 export async function api(path, options = {}) {
-  const response = await fetch(`${API}${path}`, options);
+  const response = await fetch(`${API}${path}`, { ...options, headers: withAuth(options.headers) });
   const contentType = response.headers.get("content-type") || "";
   const body = contentType.includes("application/json") ? await response.json() : null;
   if (!response.ok) {
     const detail = Array.isArray(body?.detail) ? body.detail.map((item) => item.msg).join(", ") : body?.detail;
-    throw new Error(detail || `Request failed (${response.status}).`);
+    const error = new Error(detail || `Request failed (${response.status}).`);
+    error.status = response.status;
+    if (response.status === 401 && path !== "/auth/login") {
+      setAuthToken("");
+      window.dispatchEvent(new Event(AUTH_EVENT));
+    }
+    throw error;
   }
-  return body;
+  return resolveMedia(body);
 }
 
 export function patchPost(id, patch) {
@@ -45,14 +104,20 @@ export function uploadVideo(file, onProgress) {
     const data = new FormData();
     data.append("video", file);
     request.open("POST", `${API}/upload`);
+    const token = authToken();
+    if (token) request.setRequestHeader("Authorization", `Bearer ${token}`);
     request.upload.onprogress = (event) => {
       if (event.lengthComputable) onProgress(event.loaded / event.total);
     };
     request.onload = () => {
       let body = null;
       try { body = JSON.parse(request.responseText); } catch { /* not JSON */ }
-      if (request.status >= 200 && request.status < 300 && body) resolve(body);
-      else reject(new Error(body?.detail || `Upload failed (${request.status}).`));
+      if (request.status >= 200 && request.status < 300 && body) resolve(resolveMedia(body));
+      else if (request.status === 401) {
+        setAuthToken("");
+        window.dispatchEvent(new Event(AUTH_EVENT));
+        reject(new Error("Password required. Sign in again."));
+      } else reject(new Error(body?.detail || `Upload failed (${request.status}).`));
     };
     request.onerror = () => reject(new Error("Upload failed. Is the FastAPI backend running?"));
     request.send(data);

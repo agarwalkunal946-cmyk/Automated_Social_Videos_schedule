@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  api, patchPost, uploadVideo, newJobId, nextSlots, loadSetting, saveSetting,
+  api, patchPost, uploadVideo, newJobId, nextSlots, loadSetting, saveSetting, login, AUTH_EVENT,
   DEFAULT_SLOTS, PLATFORMS, platformEnabled, platformReady, formatDateTime,
 } from "./lib/api.js";
 import { Icon, BrandMark } from "./components/icons.jsx";
@@ -65,7 +65,14 @@ export default function App() {
   const [busy, setBusy] = useState("");
   const [reviewFilter, setReviewFilter] = useState("all");
   const [menuOpen, setMenuOpen] = useState(false);
+  const [needsPassword, setNeedsPassword] = useState(false);
   const uploadToken = useRef(0);
+
+  useEffect(() => {
+    const onAuth = () => setNeedsPassword(true);
+    window.addEventListener(AUTH_EVENT, onAuth);
+    return () => window.removeEventListener(AUTH_EVENT, onAuth);
+  }, []);
 
   /* ---------- basics ---------- */
 
@@ -112,6 +119,11 @@ export default function App() {
       setAccounts(socialAccounts);
       setLoadError("");
     } catch (error) {
+      if (error.status === 401) {
+        setOnline(true);
+        setNeedsPassword(true);
+        return;
+      }
       setOnline(false);
       setLoadError(error.message || "FastAPI is not running yet.");
     }
@@ -426,6 +438,10 @@ export default function App() {
   ];
   const connectedCount = Object.values(accounts).filter((account) => account?.connected).length;
 
+  if (needsPassword) {
+    return <PasswordGate onUnlocked={() => { setNeedsPassword(false); loadAll(); }} />;
+  }
+
   return (
     <div className="shell">
       <aside className={`sidebar ${menuOpen ? "open" : ""}`}>
@@ -551,6 +567,46 @@ export default function App() {
         />
       )}
       <ShortcutN onNew={() => navigate("studio")} />
+    </div>
+  );
+}
+
+/** Shown when the hosted backend has APP_PASSWORD set and this browser isn't signed in yet. */
+function PasswordGate({ onUnlocked }) {
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [checking, setChecking] = useState(false);
+
+  async function submit(event) {
+    event.preventDefault();
+    if (!password.trim()) return;
+    setChecking(true);
+    setError("");
+    try {
+      await login(password);
+      onUnlocked();
+    } catch (failure) {
+      setError(failure.status === 401 ? "Wrong password. Try again." : failure.message || "Could not reach the backend.");
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  return (
+    <div className="gate">
+      <form className="gate-card card" onSubmit={submit}>
+        <BrandMark />
+        <h1>Clipflow</h1>
+        <p>This workspace is private. Enter the password to continue.</p>
+        <label className="field">
+          <span>Password</span>
+          <input type="password" autoFocus autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} />
+        </label>
+        {error && <div className="gate-error">{error}</div>}
+        <button className="btn btn-primary" type="submit" disabled={checking || !password.trim()}>
+          {checking ? "Checking…" : "Unlock"}
+        </button>
+      </form>
     </div>
   );
 }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Icon, PlatformLogo } from "../components/icons.jsx";
 import { Button, EmptyState, Modal, PageHeader, StatusChip } from "../components/ui.jsx";
-import { PLATFORMS, STATUS_LABELS, formatDateTime, relativeTime } from "../lib/api.js";
+import { PLATFORMS, STATUS_LABELS, connectUrl, formatDateTime, relativeTime } from "../lib/api.js";
 
 const FILTERS = [
   ["all", "All"],
@@ -245,7 +245,7 @@ function DeleteModal({ post, remote, accounts, onClose, onDelete }) {
           <Icon name="link" size={16} />
           <span>
             Deleting from YouTube needs one extra permission. Reconnect YouTube once, then come back.{" "}
-            <button className="link-btn" onClick={() => window.location.assign("/api/social/youtube/connect")}>Reconnect YouTube <Icon name="arrowRight" size={12} /></button>
+            <button className="link-btn" onClick={() => window.location.assign(connectUrl("youtube"))}>Reconnect YouTube <Icon name="arrowRight" size={12} /></button>
           </span>
         </div>
       )}
