@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import hmac
 import json
@@ -217,6 +218,11 @@ def find_video(file_id: str) -> Path | None:
     return None
 
 
+def _low_memory() -> bool:
+    """LOW_MEMORY=true for small hosts (for example a 512 MB free instance): 720p clips, one thread."""
+    return os.getenv("LOW_MEMORY", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def transcribe_video_sync(video_path: Path) -> tuple[list[dict[str, Any]], float]:
     """Transcribe speech locally; the editor works from these words and timestamps."""
     try:
@@ -227,9 +233,14 @@ def transcribe_video_sync(video_path: Path) -> tuple[list[dict[str, Any]], float
             detail="Automatic transcription is not installed. Install the backend requirements, then try again.",
         ) from error
 
+    low_memory = _low_memory()
+    model = None
     try:
-        model = WhisperModel(os.getenv("WHISPER_MODEL", "base"), device="cpu", compute_type="int8")
-        segments, _ = model.transcribe(str(video_path), beam_size=5, vad_filter=True)
+        model = WhisperModel(
+            os.getenv("WHISPER_MODEL", "base"), device="cpu", compute_type="int8",
+            cpu_threads=1 if low_memory else 0, num_workers=1,
+        )
+        segments, _ = model.transcribe(str(video_path), beam_size=1 if low_memory else 5, vad_filter=True)
         transcript = [
             {"start": round(float(segment.start), 2), "end": round(float(segment.end), 2), "text": segment.text.strip()}
             for segment in segments
@@ -237,6 +248,10 @@ def transcribe_video_sync(video_path: Path) -> tuple[list[dict[str, Any]], float
         ]
     except Exception as error:
         raise HTTPException(status_code=422, detail=f"Could not transcribe this video: {error}") from error
+    finally:
+        # Free the speech model before FFmpeg starts rendering, so both never hold memory at once.
+        del model
+        gc.collect()
     if not transcript:
         raise HTTPException(status_code=422, detail="No speech was detected. Use a video with clear speech.")
     return transcript, transcript[-1]["end"]
@@ -280,7 +295,15 @@ def render_clip(
     if not shutil.which("ffmpeg"):
         raise HTTPException(status_code=503, detail="Install FFmpeg before rendering clips.")
     duration = end - start
-    width, height = {"9:16": (1080, 1920), "16:9": (1920, 1080), "1:1": (1080, 1080)}[settings["aspect_ratio"]]
+    low_memory = _low_memory()
+    canvases = (
+        {"9:16": (720, 1280), "16:9": (1280, 720), "1:1": (720, 720)}
+        if low_memory
+        else {"9:16": (1080, 1920), "16:9": (1920, 1080), "1:1": (1080, 1080)}
+    )
+    width, height = canvases[settings["aspect_ratio"]]
+    # FFmpeg otherwise starts a thread (and frame buffers) per CPU core it can see on the host.
+    threads = ["-threads", "1"] if low_memory else []
     with tempfile.TemporaryDirectory(prefix="render-", dir=CLIP_DIR) as temp_dir:
         background = settings["background"]
         if background == "blurred":
@@ -306,12 +329,15 @@ def render_clip(
             previous = f"c{index}"
         filters += f";[{previous}]format=yuv420p[v]"
 
-        command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{start:.3f}", "-t", f"{duration:.3f}", "-i", str(video_path)]
+        command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+        if low_memory:
+            command += ["-filter_complex_threads", "1"]
+        command += [*threads, "-ss", f"{start:.3f}", "-t", f"{duration:.3f}", "-i", str(video_path)]
         for path, *_ in overlays:
             command += ["-i", str(path)]
         command += [
             "-filter_complex", filters, "-map", "[v]", "-map", "0:a?",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-c:a", "aac", "-b:a", "128k",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", *threads, "-c:a", "aac", "-b:a", "128k",
             "-movflags", "+faststart", str(output_path),
         ]
         result = subprocess.run(command, capture_output=True, text=True, timeout=900, check=False)
