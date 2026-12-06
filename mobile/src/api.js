@@ -60,9 +60,10 @@ async function lostAuth(path) {
 }
 
 /** JSON call to the backend. The free server can take a minute to wake up, so timeouts are generous. */
-export async function api(path, { method = "GET", body, timeout = 120000 } = {}) {
+export async function api(path, { method = "GET", body, timeout = 120000, signal } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
+  signal?.addEventListener("abort", () => controller.abort());
   try {
     const response = await fetch(`${BACKEND}/api${path}`, {
       method,
@@ -83,7 +84,11 @@ export async function api(path, { method = "GET", body, timeout = 120000 } = {})
     return data;
   } catch (error) {
     if (error.name === "AbortError") throw new Error("The server took too long to answer. Try again.");
-    if (error.message === "Network request failed") throw new Error("Can't reach the server. Check your internet connection.");
+    if (error.message === "Network request failed") {
+      const network = new Error("Can't reach the server. Check your internet connection.");
+      network.network = true;
+      throw network;
+    }
     throw error;
   } finally {
     clearTimeout(timer);

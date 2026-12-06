@@ -86,15 +86,40 @@ export default function CreateScreen({ accounts, notify, onCreated }) {
     setGenerating(true);
     setStartedAt(Date.now());
     setProgress({ stage: "starting" });
-    pollRef.current = setInterval(async () => {
-      try { setProgress(await api(`/progress/${jobId}`, { timeout: 15000 })); } catch { /* keep the last step */ }
-    }, 2500);
+    const controller = new AbortController();
+    // The free host's proxy can drop the long edit request even though the edit finishes,
+    // so the progress check can also finish the job: on "done" it loads the new clips itself.
+    const viaProgress = new Promise((resolve, reject) => {
+      let started = false;
+      pollRef.current = setInterval(async () => {
+        try {
+          const current = await api(`/progress/${jobId}`, { timeout: 15000 });
+          setProgress(current);
+          if (current.stage !== "waiting") started = true;
+          if (current.stage === "done" && Array.isArray(current.post_ids)) {
+            const ids = new Set(current.post_ids);
+            const all = await api("/posts");
+            resolve({ posts: (all || []).filter((post) => ids.has(post.id)), warnings: current.warnings || [] });
+          } else if (current.stage === "error") {
+            reject(new Error(current.detail || "Editing failed."));
+          } else if (started && current.stage === "waiting") {
+            reject(new Error("The server restarted while editing (it may have run out of memory). Try a shorter video."));
+          }
+        } catch { /* keep the last step */ }
+      }, 2500);
+    });
+    const viaRequest = api("/generate", {
+      method: "POST",
+      timeout: 30 * 60 * 1000,
+      signal: controller.signal,
+      body: { file_id: fileId, prompt: buildPrompt({ prompt, clipCount, format, captions }), platforms: chosen, clip_count: clipCount, job_id: jobId },
+    }).catch((error) => {
+      // Dropped connection or proxy timeout: keep waiting for the progress check instead.
+      if (error.network || [502, 503, 504].includes(error.status)) return new Promise(() => {});
+      throw error;
+    });
     try {
-      const data = await api("/generate", {
-        method: "POST",
-        timeout: 30 * 60 * 1000,
-        body: { file_id: fileId, prompt: buildPrompt({ prompt, clipCount, format, captions }), platforms: chosen, clip_count: clipCount, job_id: jobId },
-      });
+      const data = await Promise.race([viaRequest, viaProgress]);
       const created = data?.posts || [];
       notify(`${created.length} clip${created.length === 1 ? "" : "s"} ready for review.`, "success");
       if (data?.warnings?.length) notify(`Not applied: ${data.warnings.join(" · ")}`, "info");
@@ -106,6 +131,7 @@ export default function CreateScreen({ accounts, notify, onCreated }) {
       notify(error.message, "error");
     } finally {
       clearInterval(pollRef.current);
+      controller.abort();
       setGenerating(false);
       setProgress(null);
     }
