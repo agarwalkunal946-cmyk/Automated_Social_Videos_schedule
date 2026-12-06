@@ -210,25 +210,49 @@ export default function App() {
     }
     const jobId = newJobId();
     setJob((current) => ({ ...current, generating: true, jobId, progress: { stage: "starting" }, startedAt: Date.now() }));
-    const poll = setInterval(async () => {
-      try {
-        const progress = await api(`/progress/${jobId}`);
-        setJob((current) => (current.jobId === jobId && current.generating ? { ...current, progress } : current));
-      } catch { /* keep the last known step */ }
-    }, 1200);
+    const controller = new AbortController();
+    let poll;
+    // A hosting proxy can drop the long edit request even though the edit finishes, so the
+    // progress check can also finish the job: on "done" it loads the new clips itself.
+    const viaProgress = new Promise((resolve, reject) => {
+      let started = false;
+      poll = setInterval(async () => {
+        try {
+          const progress = await api(`/progress/${jobId}`);
+          setJob((current) => (current.jobId === jobId && current.generating ? { ...current, progress } : current));
+          if (progress.stage !== "waiting") started = true;
+          if (progress.stage === "done" && Array.isArray(progress.post_ids)) {
+            const ids = new Set(progress.post_ids);
+            const all = await api("/posts");
+            resolve({ posts: all.filter((post) => ids.has(post.id)), warnings: progress.warnings || [] });
+          } else if (progress.stage === "error") {
+            reject(new Error(progress.detail || "Editing failed."));
+          } else if (started && progress.stage === "waiting") {
+            reject(new Error("The server restarted while editing (it may have run out of memory). Try a shorter video."));
+          }
+        } catch { /* keep the last known step */ }
+      }, 1500);
+    });
+    const viaRequest = api("/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        file_id: job.fileId,
+        prompt: buildPrompt(studio),
+        platforms,
+        clip_count: studio.clipCount,
+        job_id: jobId,
+      }),
+    }).catch((error) => {
+      // A dropped connection or proxy timeout: keep waiting for the progress check instead.
+      if (error instanceof TypeError || [502, 503, 504].includes(error.status)) return new Promise(() => {});
+      throw error;
+    });
     try {
-      const data = await api("/generate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          file_id: job.fileId,
-          prompt: buildPrompt(studio),
-          platforms,
-          clip_count: studio.clipCount,
-          job_id: jobId,
-        }),
-      });
+      const data = await Promise.race([viaRequest, viaProgress]);
       clearInterval(poll);
+      controller.abort();
       const created = data.posts || [];
       setPosts((current) => [...created, ...current]);
       if (job.previewUrl) URL.revokeObjectURL(job.previewUrl);
@@ -243,6 +267,7 @@ export default function App() {
       }
     } catch (error) {
       clearInterval(poll);
+      controller.abort();
       setJob((current) => ({ ...current, generating: false, progress: { stage: "error", detail: error.message } }));
       notify(error.message, "error");
     }

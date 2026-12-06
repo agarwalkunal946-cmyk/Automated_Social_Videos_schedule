@@ -492,6 +492,13 @@ async def generate_drafts(request: GenerateRequest) -> dict[str, Any]:
         raise
     count = len(result["posts"])
     set_progress(request.job_id, "done", f"{count} clips ready", count, count)
+    # A hosting proxy can drop this long request even though the edit finished, so the progress
+    # record carries the result too: the website and app finish the job from it.
+    if request.job_id in _progress:
+        _progress[request.job_id].update({
+            "post_ids": [post["id"] for post in result["posts"]],
+            "warnings": result.get("warnings", []),
+        })
     return result
 
 
